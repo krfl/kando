@@ -9,7 +9,7 @@ use color_eyre::eyre::{bail, WrapErr};
 
 use clap::{Parser, Subcommand};
 
-use kando_core::board::storage::{append_activity, init_board, init_board_at, load_board, resolve_board, save_board, trash_card, remove_column_dir, rename_column_dir, BoardContext, BoardMode};
+use kando_core::board::storage::{append_activity, init_board, init_board_at, load_board, load_board_report, resolve_board, save_board, trash_card, remove_column_dir, rename_column_dir, BoardContext, BoardMode};
 use kando_core::board::{Card, Priority, generate_slug, normalize_column_orders, slug_for_rename, slug_to_name};
 
 #[derive(Parser)]
@@ -692,6 +692,11 @@ fn print_user_error(error: &color_eyre::Report) {
                 eprintln!("  but {reason}.");
                 eprintln!("  Either fix the git repository or remove .kando.toml.");
             }
+            kando_core::board::storage::StorageError::InvalidTrashMeta { path, reason } => {
+                eprintln!("error: the trash list at {} could not be read.", path.display());
+                eprintln!("  {reason}");
+                eprintln!("  Nothing was changed. Fix or move that file, then try again.");
+            }
         }
         return;
     }
@@ -714,6 +719,10 @@ fn print_user_error(error: &color_eyre::Report) {
             kando_core::board::sync::SyncError::Io(e) => {
                 eprintln!("error: sync I/O failure.");
                 eprintln!("  {e}");
+            }
+            kando_core::board::sync::SyncError::InvalidBranch { branch, reason } => {
+                eprintln!("error: {branch:?} cannot be used as a sync branch: {reason}.");
+                eprintln!("  Pick a plain branch name such as \"kando\".");
             }
         }
         return;
@@ -776,15 +785,29 @@ fn cmd_init(cwd: &Path, name: &str, git_branch: Option<String>) -> color_eyre::R
         // Initialize shadow clone
         let mut sync_state = sync::init_shadow_for_gitsync(cwd, &sync_branch)
             .wrap_err("Failed to initialize shadow clone")?;
+        let pull_status = sync::pull_shadow(&mut sync_state);
+        if matches!(pull_status, sync::SyncStatus::Offline | sync::SyncStatus::Conflict) {
+            eprintln!(
+                "warning: could not pull branch '{sync_branch}': {}",
+                sync_state.last_error.as_deref().unwrap_or("unknown error")
+            );
+        }
+
+        // The branch may already hold a board, for example one a teammate set
+        // up. Join it instead of replacing it with an empty one.
+        let shadow_kando_dir = sync_state.shadow_path.join(".kando");
+        if shadow_kando_dir.join("config.toml").exists() {
+            write_kando_toml(cwd, &sync_branch)?;
+            println!("Found an existing board on branch '{sync_branch}' and joined it.");
+            println!("Nothing was changed on the remote. Commit .kando.toml to share the board.");
+            return Ok(());
+        }
 
         // Create board in the shadow
-        let shadow_kando_dir = sync_state.shadow_path.join(".kando");
         init_board_at(&shadow_kando_dir, name, Some(&sync_branch))?;
 
         // Write .kando.toml marker in the working tree
-        let kando_toml = kando_core::config::KandoToml { branch: sync_branch.clone() };
-        let toml_str = toml::to_string_pretty(&kando_toml)?;
-        std::fs::write(cwd.join(".kando.toml"), &toml_str)?;
+        write_kando_toml(cwd, &sync_branch)?;
 
         // Push initial board to remote
         sync::commit_and_push_shadow(&mut sync_state, &format!("Initialize board '{name}'"));
@@ -808,6 +831,61 @@ fn cmd_init(cwd: &Path, name: &str, git_branch: Option<String>) -> color_eyre::R
     }
 
     Ok(())
+}
+
+/// Write the `.kando.toml` marker that points this repo at a git-synced board.
+fn write_kando_toml(cwd: &Path, branch: &str) -> color_eyre::Result<()> {
+    let kando_toml = kando_core::config::KandoToml { branch: branch.to_string() };
+    let toml_str = toml::to_string_pretty(&kando_toml)?;
+    std::fs::write(cwd.join(".kando.toml"), &toml_str)?;
+    Ok(())
+}
+
+/// Print the result of the pull half of `kando sync`. A conflict is an error.
+fn report_sync_pull(
+    status: kando_core::board::sync::SyncStatus,
+    sync_state: &kando_core::board::sync::SyncState,
+) -> color_eyre::Result<()> {
+    use kando_core::board::sync::SyncStatus;
+    match status {
+        SyncStatus::Updated => println!("Pulled changes from remote."),
+        SyncStatus::AlreadyUpToDate => println!("Already up to date."),
+        SyncStatus::Offline => println!("Could not reach remote (offline)."),
+        SyncStatus::Conflict => {
+            bail!(
+                "{} Changes are saved locally and nothing was pushed.",
+                sync_state
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("Local and remote changes to the board conflict. Nothing was merged.")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Print the result of the push half of `kando sync`. A failure is an error.
+fn report_sync_push(
+    outcome: kando_core::board::sync::PushOutcome,
+    sync_state: &kando_core::board::sync::SyncState,
+) -> color_eyre::Result<()> {
+    use kando_core::board::sync::PushOutcome;
+    match outcome {
+        PushOutcome::Pushed => {
+            println!("Pushed to remote.");
+            Ok(())
+        }
+        PushOutcome::NothingToPush => {
+            println!("Nothing to push.");
+            Ok(())
+        }
+        PushOutcome::Failed => {
+            bail!(
+                "push failed: {}\n  Changes are saved locally.",
+                sync_state.last_error.as_deref().unwrap_or("unknown error")
+            );
+        }
+    }
 }
 
 /// Ensure cwd is inside a git repo; prompt to create one if not.
@@ -1141,21 +1219,11 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
 
         println!("Pulling from remote...");
         let status = sync::pull_shadow(&mut sync_state);
-        match status {
-            sync::SyncStatus::Updated => println!("Pulled changes from remote."),
-            sync::SyncStatus::AlreadyUpToDate => println!("Already up to date."),
-            sync::SyncStatus::Offline => println!("Could not reach remote (offline)."),
-        }
+        report_sync_pull(status, &sync_state)?;
 
         println!("Pushing to remote...");
-        sync::commit_and_push_shadow(&mut sync_state, "Manual sync");
-        if sync_state.online {
-            println!("Pushed to remote.");
-        } else {
-            println!("Push failed (offline). Changes saved locally.");
-        }
-
-        return Ok(());
+        let outcome = sync::commit_and_push_shadow(&mut sync_state, "Manual sync");
+        return report_sync_push(outcome, &sync_state);
     }
 
     // Local board: legacy sync path
@@ -1189,21 +1257,11 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
 
     println!("Pulling from remote...");
     let status = sync::pull(&mut sync_state, kando_dir);
-    match status {
-        sync::SyncStatus::Updated => println!("Pulled changes from remote."),
-        sync::SyncStatus::AlreadyUpToDate => println!("Already up to date."),
-        sync::SyncStatus::Offline => println!("Could not reach remote (offline)."),
-    }
+    report_sync_pull(status, &sync_state)?;
 
     println!("Pushing to remote...");
-    sync::commit_and_push(&mut sync_state, kando_dir, "Manual sync");
-    if sync_state.online {
-        println!("Pushed to remote.");
-    } else {
-        println!("Push failed (offline). Changes saved locally.");
-    }
-
-    Ok(())
+    let outcome = sync::commit_and_push(&mut sync_state, kando_dir, "Manual sync");
+    report_sync_push(outcome, &sync_state)
 }
 
 fn cmd_config_wip(cwd: &Path, column: &str, limit: u32) -> color_eyre::Result<()> {
@@ -1702,9 +1760,11 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
         println!("Board");
     }
 
-    // 1. Board exists
-    let kando_dir = match cwd.join(".kando") {
-        dir if dir.is_dir() => {
+    // 1. Board exists. resolve_board finds git-synced boards too, and walks up
+    // from subdirectories.
+    let resolved = resolve_board(cwd).map(|ctx| ctx.kando_dir);
+    let kando_dir = match resolved {
+        Ok(dir) if dir.is_dir() => {
             checks.push(DoctorCheck {
                 name: "board_exists".into(),
                 passed: true,
@@ -1714,24 +1774,32 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
             if !json { println!("  \u{2713} Board found at {}", dir.display()); }
             dir
         }
-        _ => {
+        other => {
+            // Keep the reason when the board exists but is broken, for
+            // example a .kando.toml with no git remote.
+            let detail = match other {
+                Err(e) if !matches!(e, kando_core::board::storage::StorageError::NotFound(_)) => {
+                    format!(": {e}")
+                }
+                _ => String::new(),
+            };
             checks.push(DoctorCheck {
                 name: "board_exists".into(),
                 passed: false,
-                message: "Board not found".into(),
+                message: format!("Board not found{detail}"),
                 hint: Some("Run: kando init".into()),
             });
             if json {
                 print_json(&checks)?;
                 return Ok(1);
             }
-            bail!("Board not found in {}. Run: kando init", cwd.display());
+            bail!("Board not found in {}{detail}. Run: kando init", cwd.display());
         }
     };
 
     // 2. Board loadable
-    let board = match load_board(&kando_dir) {
-        Ok(board) => {
+    let (board, skipped) = match load_board_report(&kando_dir) {
+        Ok((board, skipped)) => {
             checks.push(DoctorCheck {
                 name: "board_config".into(),
                 passed: true,
@@ -1739,7 +1807,7 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
                 hint: None,
             });
             if !json { println!("  \u{2713} Board config valid (name: \"{}\")", board.name); }
-            board
+            (board, skipped)
         }
         Err(e) => {
             checks.push(DoctorCheck {
@@ -1789,15 +1857,42 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
         errors += 1;
     }
 
-    // 4. Card count
+    // 4. Cards. Any file load_board would skip is reported here, because the
+    // board silently goes without it.
     let total_cards: usize = board.columns.iter().map(|c| c.cards.len()).sum();
-    checks.push(DoctorCheck {
-        name: "cards".into(),
-        passed: true,
-        message: format!("{total_cards} cards loaded"),
-        hint: None,
-    });
-    if !json { println!("  \u{2713} {total_cards} cards loaded"); }
+    if skipped.is_empty() {
+        checks.push(DoctorCheck {
+            name: "cards".into(),
+            passed: true,
+            message: format!("{total_cards} cards loaded"),
+            hint: None,
+        });
+        if !json { println!("  \u{2713} {total_cards} cards loaded"); }
+    } else {
+        let message = format!(
+            "{} card file(s) could not be loaded ({total_cards} cards loaded)",
+            skipped.len()
+        );
+        let hint = "Fix or move these files. Until then the board does not show them".to_string();
+        if !json {
+            println!("  \u{2717} {message}");
+            for s in &skipped {
+                println!("      {}: {}", s.path.display(), s.reason);
+            }
+            println!("    \u{2192} {hint}");
+        }
+        let list: Vec<String> = skipped
+            .iter()
+            .map(|s| format!("{}: {}", s.path.display(), s.reason))
+            .collect();
+        checks.push(DoctorCheck {
+            name: "cards".into(),
+            passed: false,
+            message: format!("{message}: {}", list.join("; ")),
+            hint: Some(hint),
+        });
+        errors += 1;
+    }
 
     // 5. Git sync checks
     if let Some(ref branch) = board.sync_branch {
@@ -2651,11 +2746,13 @@ fn cmd_col_move(cwd: &Path, column: &str, position: &str, json: bool) -> color_e
         "last" => len.saturating_sub(1),
         n => match n.parse::<usize>() {
             Ok(pos) if pos >= 1 && pos <= len => pos - 1,
-            _ => color_eyre::eyre::bail!(
-                "Invalid position: '{}'. Use left, right, first, last, or 1–{}",
-                n,
-                len
-            ),
+            _ => {
+                color_eyre::eyre::bail!(
+                    "Invalid position: '{}'. Use left, right, first, last, or 1–{}",
+                    n,
+                    len
+                );
+            }
         },
     };
 
@@ -3397,10 +3494,12 @@ fn cmd_migrate(cwd: &Path) -> color_eyre::Result<()> {
     let board = load_board(&local_kando_dir)?;
     let branch = match board.sync_branch.as_deref() {
         Some(b) => b.to_string(),
-        None => bail!(
-            "Board has no sync_branch configured. Migration only applies to git-synced boards.\n\
-             To enable sync first, run: kando init --git"
-        ),
+        None => {
+            bail!(
+                "Board has no sync_branch configured. Migration only applies to git-synced boards.\n\
+                 To enable sync first, run: kando init --git"
+            );
+        }
     };
 
     // Step 3: Initialize shadow clone
@@ -5900,6 +5999,28 @@ mod tests {
         kando_core::board::storage::init_board(dir.path(), "Test", None).unwrap();
         let issues = cmd_doctor(dir.path(), false).unwrap();
         assert_eq!(issues, 0);
+    }
+
+    #[test]
+    fn cmd_doctor_fails_cards_check_for_broken_card_file() {
+        let dir = tempfile::tempdir().unwrap();
+        kando_core::board::storage::init_board(dir.path(), "Test", None).unwrap();
+        std::fs::write(
+            dir.path().join(".kando/columns/backlog/1.md"),
+            "---\nid = \"1\"\ntitle = \n---\n",
+        )
+        .unwrap();
+        assert_eq!(cmd_doctor(dir.path(), true).unwrap(), 1);
+        assert_eq!(cmd_doctor(dir.path(), false).unwrap(), 1);
+    }
+
+    #[test]
+    fn cmd_doctor_finds_board_from_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        kando_core::board::storage::init_board(dir.path(), "Test", None).unwrap();
+        let sub = dir.path().join("src/deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(cmd_doctor(&sub, true).unwrap(), 0);
     }
 
     #[test]

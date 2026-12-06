@@ -1,13 +1,13 @@
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use ratatui::DefaultTerminal;
 
 use fuzzy_matcher::skim::SkimMatcherV2;
 
 use kando_core::board::age::{run_auto_archive, run_auto_close};
-use kando_core::board::storage::{append_activity, load_board, load_local_config, load_trash, resolve_board, save_board, save_local_config, trash_card, restore_card, BoardContext, TrashEntry};
+use kando_core::board::storage::{append_activity, board_fingerprint, load_board_report, load_local_config, load_trash, resolve_board, save_board, save_local_config, trash_card, restore_card, BoardContext, SkippedCard, TrashEntry};
 use kando_core::config::LocalConfig;
 use kando_core::board::sync::{self, SyncState};
 use kando_core::board::{Board, Card, Column};
@@ -176,10 +176,12 @@ pub enum InputTarget {
 #[derive(Debug, Clone)]
 pub enum ConfirmTarget {
     DeleteCard(String), // card id
+    // Ids and slugs rather than positions: the board can be reloaded or
+    // reordered while the prompt is open.
     WipLimitMove {
-        from_col: usize,
-        card_idx: usize,
-        to_col: usize,
+        card_id: String,
+        from_slug: String,
+        to_slug: String,
     },
     ColRemove(String), // slug of column to remove
     DeleteTemplate(String), // template slug
@@ -335,6 +337,14 @@ pub struct AppState {
     pub notification_is_hook: bool,
     /// Board reload deferred because a hook completed while not in Normal mode.
     pub pending_hook_reload: bool,
+    /// Fingerprint of the board on disk as of our last load or save. `None`
+    /// means no board directory is being watched, so nothing is reloaded.
+    pub disk_fingerprint: Option<u64>,
+    /// Card files the last load had to skip, sorted. Kept so the warning shows
+    /// once per distinct set instead of on every reload.
+    pub skipped_cards: Vec<std::path::PathBuf>,
+    /// The sync error last shown as a notification, so each one shows once.
+    pub shown_sync_error: Option<String>,
 }
 
 impl AppState {
@@ -366,6 +376,9 @@ impl AppState {
             hook_rx: None,
             notification_is_hook: false,
             pending_hook_reload: false,
+            disk_fingerprint: None,
+            skipped_cards: Vec::new(),
+            shown_sync_error: None,
         }
     }
 
@@ -579,6 +592,159 @@ fn next_visible_column(board: &Board, from: usize, forward: bool, show_hidden: b
     }
 }
 
+/// Select the card with `id` in the focused column. Falls back to the filtered
+/// clamp when the card is not there or is hidden by the active filters.
+///
+/// Mutations call this after `sort_cards()`, which can move the card to a new
+/// index; keeping the old index would make the next key act on another card.
+fn select_card_by_id(state: &mut AppState, board: &Board, id: &str) {
+    if let Some(idx) = board
+        .columns
+        .get(state.focused_column)
+        .and_then(|col| col.cards.iter().position(|c| c.id == id))
+    {
+        state.selected_card = idx;
+    }
+    state.clamp_selection_filtered(board);
+}
+
+/// The visible column closest to `from`, preferring the left one on a tie.
+fn nearest_visible_column(board: &Board, from: usize) -> Option<usize> {
+    (0..board.columns.len())
+        .filter(|&i| !board.columns[i].hidden)
+        .min_by_key(|&i| (i.abs_diff(from), i))
+}
+
+/// Put focus back after the board was replaced: on the column with `slug`, or
+/// the same index clamped into range when that column is gone, and never on a
+/// hidden column while hidden columns are not shown. Then reselect `card_id`.
+fn restore_focus(state: &mut AppState, board: &Board, slug: Option<&str>, card_id: Option<&str>) {
+    if board.columns.is_empty() {
+        state.focused_column = 0;
+        state.selected_card = 0;
+        return;
+    }
+    state.focused_column = slug
+        .and_then(|s| board.columns.iter().position(|c| c.slug == s))
+        .unwrap_or_else(|| state.focused_column.min(board.columns.len() - 1));
+    if !state.show_hidden_columns && board.columns[state.focused_column].hidden {
+        if let Some(idx) = nearest_visible_column(board, state.focused_column) {
+            state.focused_column = idx;
+        }
+    }
+    match card_id {
+        Some(id) => select_card_by_id(state, board, id),
+        None => state.clamp_selection_filtered(board),
+    }
+}
+
+/// Warn about card files a load had to skip, once per distinct set.
+/// Returns true when a warning was shown.
+fn note_skipped_cards(state: &mut AppState, skipped: &[SkippedCard]) -> bool {
+    let mut paths: Vec<std::path::PathBuf> = skipped.iter().map(|s| s.path.clone()).collect();
+    paths.sort();
+    let warn = !paths.is_empty() && paths != state.skipped_cards;
+    if warn {
+        let n = paths.len();
+        let (files, verb) = if n == 1 { ("file", "was") } else { ("files", "were") };
+        state.notify_error(format!(
+            "{n} card {files} could not be read and {verb} left out. Run `kando doctor` for details"
+        ));
+    }
+    state.skipped_cards = paths;
+    warn
+}
+
+/// First load of the board at startup.
+fn load_initial_board(
+    state: &mut AppState,
+    kando_dir: &std::path::Path,
+) -> Result<Board, kando_core::board::storage::StorageError> {
+    // Taken before the load so a write that lands during it is noticed later.
+    let fingerprint = board_fingerprint(kando_dir);
+    let (board, skipped) = load_board_report(kando_dir)?;
+    note_skipped_cards(state, &skipped);
+    restore_focus(state, &board, None, None);
+    state.disk_fingerprint = Some(fingerprint);
+    Ok(board)
+}
+
+/// What `reload_board` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    /// The board could not be loaded; the old one is still in place and an
+    /// error notification says why.
+    Failed,
+    /// The board was replaced.
+    Done,
+    /// The board was replaced and a warning about skipped card files is showing.
+    Warned,
+}
+
+/// Reload the board from disk, keeping the focused column and selected card.
+/// On error the current board stays and an error notification is shown.
+fn reload_board(board: &mut Board, state: &mut AppState, kando_dir: &std::path::Path) -> Reload {
+    let slug = board.columns.get(state.focused_column).map(|c| c.slug.clone());
+    let card_id = state.selected_card_ref(board).map(|c| c.id.clone());
+    // Recorded even when the load fails, so a broken board is not retried
+    // (and reported) on every tick, only after it changes again.
+    state.disk_fingerprint = Some(board_fingerprint(kando_dir));
+    match load_board_report(kando_dir) {
+        Ok((new_board, skipped)) => {
+            *board = new_board;
+            let warned = note_skipped_cards(state, &skipped);
+            restore_focus(state, board, slug.as_deref(), card_id.as_deref());
+            if warned { Reload::Warned } else { Reload::Done }
+        }
+        Err(e) => {
+            state.notify_error(format!("Could not reload the board: {e}"));
+            Reload::Failed
+        }
+    }
+}
+
+/// True when the board on disk changed since our last load or save. Always
+/// false while no fingerprint is recorded.
+fn board_changed_on_disk(state: &AppState, kando_dir: &std::path::Path) -> bool {
+    state
+        .disk_fingerprint
+        .is_some_and(|fp| fp != board_fingerprint(kando_dir))
+}
+
+/// Record the current fingerprint after our own writes, so they do not look
+/// like changes from another process. Does nothing while nothing is watched.
+fn record_fingerprint(state: &mut AppState, kando_dir: &std::path::Path) {
+    if state.disk_fingerprint.is_some() {
+        state.disk_fingerprint = Some(board_fingerprint(kando_dir));
+    }
+}
+
+/// Show a sync error once. A repeat of the same error is skipped. Passing
+/// `None` forgets it, so the next error shows.
+fn note_sync_error(state: &mut AppState, error: Option<&str>) {
+    match error {
+        Some(e) if state.shown_sync_error.as_deref() != Some(e) => {
+            state.notify_error(e.to_string());
+            state.shown_sync_error = Some(e.to_string());
+        }
+        Some(_) => {}
+        None => state.shown_sync_error = None,
+    }
+}
+
+/// Show whatever error the last sync operation left behind, once.
+fn note_current_sync_error(state: &mut AppState) {
+    let current = state.sync_state.as_ref().and_then(|ss| ss.last_error.clone());
+    note_sync_error(state, current.as_deref());
+}
+
+/// Whether a key event should act. Crossterm on Windows also reports key
+/// releases, which would fire every key twice. Repeats are kept so held keys
+/// still scroll.
+fn is_actionable_key(key: &KeyEvent) -> bool {
+    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+}
+
 /// Jump to the next (or previous) visible card across all columns,
 /// wrapping around. Used by `n` / `N` after a filter is active.
 fn jump_to_visible_card(board: &Board, state: &mut AppState, forward: bool) {
@@ -628,14 +794,17 @@ fn jump_to_visible_card(board: &Board, state: &mut AppState, forward: bool) {
 }
 
 /// Run auto-close, save if any cards were closed, sync, and notify.
+/// Returns true when the board was saved.
 fn handle_auto_close(
     board: &mut Board,
     state: &mut AppState,
     ctx: &BoardContext,
-) -> color_eyre::Result<()> {
+) -> color_eyre::Result<bool> {
     let kando_dir = &ctx.kando_dir;
     let mut messages = Vec::new();
     let now = Utc::now();
+    // Both passes below re-sort columns, so remember which card was selected.
+    let selected_id = state.selected_card_ref(board).map(|c| c.id.clone());
 
     let closed = run_auto_close(board, now);
     if !closed.is_empty() {
@@ -692,6 +861,13 @@ fn handle_auto_close(
         ));
     }
 
+    if !closed.is_empty() || !aa.is_empty() {
+        match selected_id {
+            Some(id) => select_card_by_id(state, board, &id),
+            None => state.clamp_selection_filtered(board),
+        }
+    }
+
     // Purge old trash entries
     use kando_core::board::storage::purge_trash;
     if let Ok(purged) = purge_trash(kando_dir, board.policies.trash_purge_days) {
@@ -714,7 +890,7 @@ fn handle_auto_close(
         state.notify(messages.join("; "));
     }
 
-    Ok(())
+    Ok(!closed.is_empty() || !aa.is_empty())
 }
 
 /// Try to move the selected card to an adjacent visible column.
@@ -747,22 +923,27 @@ fn try_move_card(
     let card_idx = state.selected_card.min(col.cards.len() - 1);
     let from = state.focused_column;
 
+    let card_id = board.columns[from].cards[card_idx].id.clone();
+
     if board.columns[to].is_over_wip_limit() {
         state.mode = Mode::Confirm {
             prompt: "Column over WIP limit, move anyway?",
-            on_confirm: ConfirmTarget::WipLimitMove { from_col: from, card_idx, to_col: to },
+            on_confirm: ConfirmTarget::WipLimitMove {
+                card_id,
+                from_slug: board.columns[from].slug.clone(),
+                to_slug: board.columns[to].slug.clone(),
+            },
         };
         return Ok(None);
     }
 
-    let card_id = board.columns[from].cards[card_idx].id.clone();
     let card_title = board.columns[from].cards[card_idx].title.clone();
     let from_name = board.columns[from].name.clone();
     let to_name = board.columns[to].name.clone();
     board.move_card(from, card_idx, to);
     board.columns[to].sort_cards();
     state.focused_column = to;
-    state.clamp_selection_filtered(board);
+    select_card_by_id(state, board, &card_id);
     save_board(kando_dir, board)?;
     append_activity(kando_dir, "move", &card_id, &card_title,
         &[("from", &from_name), ("to", &to_name)]);
@@ -770,22 +951,107 @@ fn try_move_card(
     Ok(Some(format!("Move card #{card_id} \"{card_title}\" from {from_name} to {to_name}")))
 }
 
+/// The error to show for a pull that ended in a conflict.
+fn conflict_message(ss: &sync::SyncState) -> String {
+    ss.last_error
+        .clone()
+        .unwrap_or_else(|| "Local and remote changes to the board conflict. Nothing was merged.".into())
+}
+
+/// How often the background work in `background_tick` runs.
+const AUTO_CLOSE_INTERVAL: Duration = Duration::from_secs(60);
+const SYNC_INTERVAL: Duration = Duration::from_secs(30);
+const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When each kind of background work last ran.
+struct BackgroundTimers {
+    last_auto_close: Instant,
+    last_sync: Instant,
+    last_disk_check: Instant,
+}
+
+impl BackgroundTimers {
+    fn new(now: Instant) -> Self {
+        Self { last_auto_close: now, last_sync: now, last_disk_check: now }
+    }
+}
+
+/// Periodic work between key presses: notice writes from other processes,
+/// auto-close and the sync pull.
+///
+/// All of it can swap or reorder the board, and prompts hold card positions,
+/// so it only runs in Normal mode. A timer that comes due in another mode is
+/// left due and runs on the first tick back in Normal.
+fn background_tick(
+    board: &mut Board,
+    state: &mut AppState,
+    ctx: &BoardContext,
+    timers: &mut BackgroundTimers,
+    now: Instant,
+) -> color_eyre::Result<()> {
+    let kando_dir = &ctx.kando_dir;
+    if matches!(state.mode, Mode::Normal) {
+        if now.duration_since(timers.last_disk_check) >= DISK_CHECK_INTERVAL {
+            timers.last_disk_check = now;
+            if board_changed_on_disk(state, kando_dir) {
+                reload_board(board, state, kando_dir);
+            }
+        }
+
+        if now.duration_since(timers.last_auto_close) >= AUTO_CLOSE_INTERVAL {
+            // Auto-close saves the whole board, so start from what is on disk.
+            if board_changed_on_disk(state, kando_dir) {
+                reload_board(board, state, kando_dir);
+            }
+            if handle_auto_close(board, state, ctx)? {
+                record_fingerprint(state, kando_dir);
+            }
+            timers.last_auto_close = now;
+        }
+
+        if now.duration_since(timers.last_sync) >= SYNC_INTERVAL {
+            if let Some(sync_state) = state.sync_state.as_mut() {
+                let status = ctx.sync_pull(sync_state);
+                let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(sync_state));
+                if status == sync::SyncStatus::Updated {
+                    state.notify("Synced from remote");
+                    reload_board(board, state, kando_dir);
+                }
+                if let Some(msg) = conflict {
+                    note_sync_error(state, Some(&msg));
+                }
+            }
+            timers.last_sync = now;
+        }
+    }
+
+    // Pushes happen in process_action and auto-close; this is where a new
+    // error from any of them gets shown.
+    note_current_sync_error(state);
+    Ok(())
+}
+
 /// Main TUI application loop.
 pub fn run(terminal: &mut DefaultTerminal, start_dir: &std::path::Path, nerd_font_flag: bool) -> color_eyre::Result<()> {
+    // A git or ssh prompt under the UI cannot be answered and would hang it.
+    sync::set_interactive(false);
+
     let ctx = resolve_board(start_dir)?;
     let kando_dir = &ctx.kando_dir;
 
-    // Initialize sync based on board mode
+    // Initialize sync based on board mode. The ssh-agent hint that init leaves
+    // in last_error is cleared by a successful pull, so keep it to show later.
+    let mut sync_init_error = None;
     let initial_sync_state = match &ctx.mode {
         kando_core::board::storage::BoardMode::GitSync { branch, .. } => {
             match sync::init_shadow_for_gitsync(&ctx.project_root, branch) {
                 Ok(mut ss) => {
+                    let init_hint = ss.last_error.clone();
                     let status = sync::pull_shadow(&mut ss);
-                    let pulled = status == sync::SyncStatus::Updated;
-                    Some((ss, pulled))
+                    Some((ss, status, init_hint))
                 }
                 Err(e) => {
-                    eprintln!("Sync init failed: {e}");
+                    sync_init_error = Some(format!("Sync init failed: {e}"));
                     None
                 }
             }
@@ -793,14 +1059,23 @@ pub fn run(terminal: &mut DefaultTerminal, start_dir: &std::path::Path, nerd_fon
         kando_core::board::storage::BoardMode::Local => None,
     };
 
-    let mut board = load_board(kando_dir)?;
     let mut state = AppState::new();
+    let mut board = load_initial_board(&mut state, kando_dir)?;
 
-    if let Some((ss, pulled)) = initial_sync_state {
-        state.sync_state = Some(ss);
-        if pulled {
+    if let Some(msg) = sync_init_error {
+        state.notify_error(msg);
+    }
+    if let Some((ss, status, init_hint)) = initial_sync_state {
+        let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(&ss));
+        if status == sync::SyncStatus::Updated {
             state.notify("Synced from remote");
         }
+        state.sync_state = Some(ss);
+        note_sync_error(&mut state, init_hint.as_deref());
+        if let Some(msg) = conflict {
+            note_sync_error(&mut state, Some(&msg));
+        }
+        note_current_sync_error(&mut state);
     }
 
     // Set up hook notification channel
@@ -828,22 +1103,35 @@ pub fn run(terminal: &mut DefaultTerminal, start_dir: &std::path::Path, nerd_fon
         if let Some(ref branch) = board.sync_branch {
             match sync::init_shadow(kando_dir, branch) {
                 Ok(mut sync_state) => {
+                    let init_hint = sync_state.last_error.clone();
                     let status = sync::pull(&mut sync_state, kando_dir);
-                    if status == sync::SyncStatus::Updated {
-                        board = load_board(kando_dir)?;
-                        state.notify("Synced from remote");
-                    }
+                    let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(&sync_state));
                     state.sync_state = Some(sync_state);
+                    if status == sync::SyncStatus::Updated {
+                        state.notify("Synced from remote");
+                        reload_board(&mut board, &mut state, kando_dir);
+                    }
+                    note_sync_error(&mut state, init_hint.as_deref());
+                    if let Some(msg) = conflict {
+                        note_sync_error(&mut state, Some(&msg));
+                    }
+                    note_current_sync_error(&mut state);
                 }
                 Err(e) => {
-                    state.notify(format!("Sync init failed: {e}"));
+                    state.notify_error(format!("Sync init failed: {e}"));
                 }
             }
         }
     }
 
-    // Run auto-close on startup
-    handle_auto_close(&mut board, &mut state, &ctx)?;
+    // Run auto-close on startup. It saves the whole board, so first pick up
+    // anything written while the sync above was talking to the remote.
+    if board_changed_on_disk(&state, kando_dir) {
+        reload_board(&mut board, &mut state, kando_dir);
+    }
+    if handle_auto_close(&mut board, &mut state, &ctx)? {
+        record_fingerprint(&mut state, kando_dir);
+    }
 
     // Warn at startup if the 'archive' column is missing (reserved for archiving).
     if !board.columns.iter().any(|c| c.slug == "archive") {
@@ -860,10 +1148,7 @@ pub fn run(terminal: &mut DefaultTerminal, start_dir: &std::path::Path, nerd_fon
         let _ = save_local_config(kando_dir, &local_cfg);
     }
 
-    let mut last_auto_close = Instant::now();
-    let auto_close_interval = Duration::from_secs(60);
-    let mut last_sync = Instant::now();
-    let sync_interval = Duration::from_secs(30);
+    let mut timers = BackgroundTimers::new(Instant::now());
 
     loop {
         // Tick
@@ -871,56 +1156,31 @@ pub fn run(terminal: &mut DefaultTerminal, start_dir: &std::path::Path, nerd_fon
 
         // Perform deferred hook reload once we return to Normal mode.
         if state.pending_hook_reload && matches!(state.mode, Mode::Normal) {
-            if let Ok(new_board) = load_board(kando_dir) {
-                board = new_board;
-                state.clamp_selection_filtered(&board);
-            }
+            reload_board(&mut board, &mut state, kando_dir);
             state.pending_hook_reload = false;
         }
 
         // Drain hook results (only when no active notification)
         if state.notification.is_none() {
-            if let Some(ref rx) = state.hook_rx {
-                if let Ok(notif) = rx.try_recv() {
-                    // Reload board in case the hook modified card files on disk.
-                    if matches!(state.mode, Mode::Normal) {
-                        if let Ok(new_board) = load_board(kando_dir) {
-                            board = new_board;
-                            state.clamp_selection_filtered(&board);
-                        }
-                    } else {
-                        state.pending_hook_reload = true;
-                    }
-                    if notif.is_error {
-                        state.notify_error(notif.message);
-                    } else {
-                        state.notify(notif.message);
-                    }
-                    state.notification_is_hook = true;
+            if let Some(notif) = state.hook_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                if notif.is_error {
+                    state.notify_error(notif.message);
+                } else {
+                    state.notify(notif.message);
+                }
+                state.notification_is_hook = true;
+                // Reload board in case the hook modified card files on disk.
+                // A reload error or skipped-card warning matters more than
+                // the hook message, so it is allowed to replace it.
+                if matches!(state.mode, Mode::Normal) {
+                    reload_board(&mut board, &mut state, kando_dir);
+                } else {
+                    state.pending_hook_reload = true;
                 }
             }
         }
 
-        // Periodic auto-close
-        if last_auto_close.elapsed() >= auto_close_interval {
-            handle_auto_close(&mut board, &mut state, &ctx)?;
-            last_auto_close = Instant::now();
-        }
-
-        // Periodic sync pull
-        if last_sync.elapsed() >= sync_interval {
-            if let Some(ref mut sync_state) = state.sync_state {
-                let status = ctx.sync_pull(sync_state);
-                if status == sync::SyncStatus::Updated {
-                    if let Ok(new_board) = load_board(kando_dir) {
-                        board = new_board;
-                        state.clamp_selection(&board);
-                        state.notify("Synced from remote");
-                    }
-                }
-            }
-            last_sync = Instant::now();
-        }
+        background_tick(&mut board, &mut state, &ctx, &mut timers, Instant::now())?;
 
         // Render
         let now = Utc::now();
@@ -929,7 +1189,7 @@ pub fn run(terminal: &mut DefaultTerminal, start_dir: &std::path::Path, nerd_fon
         // Handle input
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
-                Event::Key(key) => {
+                Event::Key(key) if is_actionable_key(&key) => {
                     let action = map_key(key, &state.mode);
                     process_action(&mut board, &mut state, action, terminal, &ctx)?;
 
@@ -948,13 +1208,54 @@ pub fn run(terminal: &mut DefaultTerminal, start_dir: &std::path::Path, nerd_fon
     Ok(())
 }
 
-fn process_action(
+/// Handle one action, first making sure it acts on the board that is on disk.
+///
+/// If another process changed the board since our last load or save, reload
+/// it before acting. In Normal mode the action then runs on the fresh board.
+/// In any other mode a prompt may be holding card positions from the old
+/// board, so the action is cancelled instead.
+fn process_action<B: ratatui::backend::Backend>(
     board: &mut Board,
     state: &mut AppState,
     action: Action,
-    terminal: &mut DefaultTerminal,
+    terminal: &mut ratatui::Terminal<B>,
     ctx: &BoardContext,
-) -> color_eyre::Result<()> {
+) -> color_eyre::Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
+    let kando_dir = &ctx.kando_dir;
+    if !matches!(action, Action::None) && board_changed_on_disk(state, kando_dir) {
+        let was_normal = matches!(state.mode, Mode::Normal);
+        let reload = reload_board(board, state, kando_dir);
+        if !was_normal {
+            state.mode = Mode::Normal;
+            state.ghost_text = None;
+            state.completion_hint = None;
+            // Keep a reload error or skipped-card warning on screen instead.
+            if reload == Reload::Done {
+                state.notify("Board changed on disk; action cancelled");
+            }
+            return Ok(());
+        }
+    }
+
+    let result = dispatch_action(board, state, action, terminal, ctx);
+    // Our own saves must not look like another process writing.
+    record_fingerprint(state, kando_dir);
+    result
+}
+
+fn dispatch_action<B: ratatui::backend::Backend>(
+    board: &mut Board,
+    state: &mut AppState,
+    action: Action,
+    terminal: &mut ratatui::Terminal<B>,
+    ctx: &BoardContext,
+) -> color_eyre::Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
     let kando_dir = &ctx.kando_dir;
     let was_minor_mode = matches!(state.mode, Mode::Goto | Mode::GotoColumn | Mode::Space | Mode::Column | Mode::ColMove | Mode::FilterMenu | Mode::Template);
     let mut sync_message: Option<String> = None;
@@ -1211,9 +1512,11 @@ fn process_action(
         // Board-level actions
         Action::ReloadBoard => {
             state.mode = Mode::Normal;
-            *board = load_board(kando_dir)?;
-            state.clamp_selection_filtered(board);
+            // An explicit reload shows the skipped-card warning again.
+            state.skipped_cards.clear();
+            // Set first so a load error or warning replaces it.
             state.notify("Board reloaded");
+            reload_board(board, state, kando_dir);
         }
         Action::ShowHelp => state.mode = Mode::Help { scroll: 0, page: HelpPage::Keybindings },
         Action::ToggleHelpPage => {
@@ -1326,7 +1629,7 @@ fn handle_repeat_last(
             board.move_card(from, card_idx, to);
             board.columns[to].sort_cards();
             state.focused_column = to;
-            state.clamp_selection_filtered(board);
+            select_card_by_id(state, board, &card_id);
             save_board(kando_dir, board)?;
             append_activity(kando_dir, "move", &card_id, &card_title,
                 &[("from", &from_name), ("to", &to_name)]);
@@ -1347,7 +1650,7 @@ fn handle_repeat_last(
                 save_board(kando_dir, board)?;
                 append_activity(kando_dir, "priority", &card_id, &card_title,
                     &[("column", &col_name), ("priority", &p_str)]);
-                state.clamp_selection_filtered(board);
+                select_card_by_id(state, board, &card_id);
                 state.notify(format!("Priority: {p_str}"));
                 return Ok(Some(format!("Update priority of #{card_id} \"{card_title}\" to {p_str}")));
             }
@@ -1365,7 +1668,7 @@ fn handle_repeat_last(
                 save_board(kando_dir, board)?;
                 append_activity(kando_dir, "tags", &card_id, &card_title,
                     &[("column", &col_name)]);
-                state.clamp_selection_filtered(board);
+                select_card_by_id(state, board, &card_id);
                 state.notify("Tags updated");
                 return Ok(Some(format!("Update tags on #{card_id} \"{card_title}\"")));
             }
@@ -1383,7 +1686,7 @@ fn handle_repeat_last(
                 save_board(kando_dir, board)?;
                 append_activity(kando_dir, "assignees", &card_id, &card_title,
                     &[("column", &col_name)]);
-                state.clamp_selection_filtered(board);
+                select_card_by_id(state, board, &card_id);
                 state.notify("Assignees updated");
                 return Ok(Some(format!("Update assignees on #{card_id} \"{card_title}\"")));
             }
@@ -1414,7 +1717,7 @@ fn handle_repeat_last(
                 let action_str = if target.is_some() { "Block" } else { "Unblock" };
                 append_activity(kando_dir, "blocker", &card_id, &card_title,
                     &[("column", &col_name), ("blocked", blocked_str)]);
-                state.clamp_selection_filtered(board);
+                select_card_by_id(state, board, &card_id);
                 state.notify(msg);
                 return Ok(Some(format!("{action_str} #{card_id} \"{card_title}\"")));
             }
@@ -1539,6 +1842,7 @@ fn handle_repeat_last(
         }
         RepeatableAction::SortColumn(sort_key) => {
             let col_idx = state.focused_column;
+            let selected_id = state.selected_card_ref(board).map(|c| c.id.clone());
             if let Some(col) = board.columns.get_mut(col_idx) {
                 if col.cards.is_empty() {
                     state.notify("No cards to sort");
@@ -1554,7 +1858,10 @@ fn handle_repeat_last(
                         return Ok(None);
                     }
                 }
-                state.clamp_selection_filtered(board);
+                match selected_id {
+                    Some(id) => select_card_by_id(state, board, &id),
+                    None => state.clamp_selection_filtered(board),
+                }
                 save_board(kando_dir, board)?;
                 state.notify(format!("Sorted by {sort_key}"));
                 return Ok(Some("Sort column".into()));
@@ -2020,23 +2327,30 @@ where
 
                 terminal.clear()?;
 
-                // Always reload, since the user may have saved before the editor exited
-                *board = load_board(kando_dir)?;
-                if let Some((col_idx, card_idx)) = board.find_card(&card_id) {
-                    let card_title = board.columns[col_idx].cards[card_idx].title.clone();
-                    let col_name = board.columns[col_idx].name.clone();
-                    board.columns[col_idx].cards[card_idx].touch();
-                    board.columns[col_idx].sort_cards();
-                    save_board(kando_dir, board)?;
-                    append_activity(kando_dir, "edit", &card_id, &card_title,
-                        &[("column", &col_name)]);
-                    sync_message = Some(format!("Edit card #{card_id} \"{card_title}\""));
+                // Always reload, since the user may have saved before the editor exited.
+                // If the reload fails, saving the old board would overwrite the edit.
+                let reload = reload_board(board, state, kando_dir);
+                if reload != Reload::Failed {
+                    if let Some((col_idx, card_idx)) = board.find_card(&card_id) {
+                        let card_title = board.columns[col_idx].cards[card_idx].title.clone();
+                        let col_name = board.columns[col_idx].name.clone();
+                        board.columns[col_idx].cards[card_idx].touch();
+                        board.columns[col_idx].sort_cards();
+                        select_card_by_id(state, board, &card_id);
+                        save_board(kando_dir, board)?;
+                        append_activity(kando_dir, "edit", &card_id, &card_title,
+                            &[("column", &col_name)]);
+                        sync_message = Some(format!("Edit card #{card_id} \"{card_title}\""));
+                    }
                 }
-                state.clamp_selection_filtered(board);
 
                 match editor_result {
+                    // A reload error or a warning that the edited card no
+                    // longer parses matters more than the success message.
                     Ok(status) if status.success() => {
-                        state.notify("Card updated");
+                        if reload == Reload::Done {
+                            state.notify("Card updated");
+                        }
                     }
                     Ok(status) => {
                         state.notify_error(format!("Editor exited with {status}"));
@@ -2123,7 +2437,7 @@ where
                         &[("column", &col_name), ("blocked", "false")]);
                     sync_message = Some(format!("Unblock #{card_id} \"{card_title}\""));
                     state.last_repeatable = Some(RepeatableAction::SetBlocked(None));
-                    state.clamp_selection_filtered(board);
+                    select_card_by_id(state, board, &card_id);
                     state.notify("Blocker removed");
                 } else {
                     // Open input for blocker reason
@@ -2320,6 +2634,7 @@ fn apply_due_date(
         save_board(kando_dir, board)?;
         let date_str = due.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "none".into());
         append_activity(kando_dir, "due", &card_id, &card_title, &[("due", &date_str), ("column", &col_name)]);
+        select_card_by_id(state, board, &card_id);
         state.last_repeatable = Some(RepeatableAction::SetDueDate(due));
         if due.is_some() {
             state.notify(format!("Due: {date_str}"));
@@ -2741,6 +3056,7 @@ fn handle_input_confirm(
                     col.cards.push(card);
                     col.sort_cards();
                 }
+                select_card_by_id(state, board, &id);
                 save_board(kando_dir, board)?;
                 append_activity(kando_dir, "create", &id, &title,
                     &[("column", &col_name)]);
@@ -2776,6 +3092,7 @@ fn handle_input_confirm(
                     col.cards.push(card);
                     col.sort_cards();
                 }
+                select_card_by_id(state, board, &id);
                 save_board(kando_dir, board)?;
                 append_activity(kando_dir, "create", &id, &title,
                     &[("column", &col_name), ("template", &slug)]);
@@ -2864,7 +3181,7 @@ fn handle_input_confirm(
             append_activity(kando_dir, "tags", &card_id, &card_title,
                 &[("column", &col_name)]);
             sync_message = Some(format!("Update tags on #{card_id} \"{card_title}\""));
-            state.clamp_selection_filtered(board);
+            select_card_by_id(state, board, &card_id);
             state.notify("Tags updated");
         }
         Mode::Input {
@@ -3018,7 +3335,7 @@ fn handle_input_confirm(
             append_activity(kando_dir, "assignees", &card_id, &card_title,
                 &[("column", &col_name)]);
             sync_message = Some(format!("Update assignees on #{card_id} \"{card_title}\""));
-            state.clamp_selection_filtered(board);
+            select_card_by_id(state, board, &card_id);
             state.notify("Assignees updated");
         }
         Mode::Input {
@@ -3057,7 +3374,7 @@ fn handle_input_confirm(
                     &[("column", &col_name), ("blocked", "true")]);
                 sync_message = Some(format!("Block #{card_id} \"{card_title}\""));
                 state.last_repeatable = Some(RepeatableAction::SetBlocked(Some(reason)));
-                state.clamp_selection_filtered(board);
+                select_card_by_id(state, board, &card_id);
                 state.notify("Card blocked");
             }
         }
@@ -3220,7 +3537,7 @@ fn handle_input_confirm(
                                 &[("column", &col_name), ("priority", &new_priority)]);
                             sync_message = Some(format!("Update priority of #{card_id} \"{card_title}\" to {new_priority}"));
                             state.last_repeatable = Some(RepeatableAction::SetPriority(*priority));
-                            state.clamp_selection_filtered(board);
+                            select_card_by_id(state, board, &card_id);
                             state.notify(priority_str);
                         }
                     }
@@ -3228,6 +3545,7 @@ fn handle_input_confirm(
                 PickerTarget::SortColumn => {
                     if let Some((field, _)) = items.get(selected) {
                         let col_idx = state.focused_column;
+                        let selected_id = state.selected_card_ref(board).map(|c| c.id.clone());
                         if let Some(col) = board.columns.get_mut(col_idx) {
                             match field.as_str() {
                                 "priority" => {
@@ -3248,7 +3566,10 @@ fn handle_input_confirm(
                                 }
                                 _ => {}
                             }
-                            state.clamp_selection_filtered(board);
+                            match selected_id {
+                                Some(id) => select_card_by_id(state, board, &id),
+                                None => state.clamp_selection_filtered(board),
+                            }
                             save_board(kando_dir, board)?;
                             state.last_repeatable = Some(RepeatableAction::SortColumn(field.clone()));
                             sync_message = Some("Sort column".into());
@@ -3374,7 +3695,7 @@ fn handle_input_confirm(
                             board.move_card(from, card_idx, to);
                             board.columns[to].sort_cards();
                             state.focused_column = to;
-                            state.clamp_selection_filtered(board);
+                            select_card_by_id(state, board, &card_id);
                             save_board(kando_dir, board)?;
                             append_activity(kando_dir, "move", &card_id, &card_title,
                                 &[("from", &from_name), ("to", &to_name)]);
@@ -3433,24 +3754,26 @@ fn handle_undo(
         .map(|i| (i, false))
         .unwrap_or((0, true));
     let target_slug = board.columns[target_col].slug.clone();
+    // Taken before the reload below, which may change the column list.
+    let target_col_name = board.columns[target_col].name.clone();
     let card_id = entry.id.clone();
 
     match restore_card(kando_dir, &card_id, &target_slug) {
         Ok(()) => {
             // last_delete was already consumed by .take() above; just clear the session flag.
             state.deleted_this_session = false;
-            *board = load_board(kando_dir)?;
-            let target_col_name = board.columns[target_col].name.clone();
+            let reload = reload_board(board, state, kando_dir);
             append_activity(kando_dir, "restore", &entry.id, &entry.title,
                 &[("column", &target_col_name)]);
             if let Some((col_idx, card_idx)) = board.find_card(&card_id) {
                 state.focused_column = col_idx;
                 state.selected_card = card_idx;
             } else {
-                state.focused_column = target_col;
-                state.clamp_selection_filtered(board);
+                restore_focus(state, board, Some(&target_slug), None);
             }
-            if used_fallback {
+            if reload == Reload::Failed {
+                // Keep the reload error visible; the file is restored on disk.
+            } else if used_fallback {
                 state.notify(format!(
                     "Restored: {} (original column gone, moved to {})",
                     entry.title,
@@ -3598,6 +3921,17 @@ where
 
 // ---------------------------------------------------------------------------
 
+/// Whether `columns/<slug>/` holds any `*.md` file. A missing folder holds none.
+fn column_dir_has_card_files(kando_dir: &std::path::Path, slug: &str) -> bool {
+    std::fs::read_dir(kando_dir.join("columns").join(slug))
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|e| {
+                e.path().extension().and_then(|x| x.to_str()) == Some("md")
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn handle_confirm(
     board: &mut Board,
     state: &mut AppState,
@@ -3618,7 +3952,8 @@ fn handle_confirm(
                         let col_slug = board.columns[col_idx].slug.clone();
                         let col_name = board.columns[col_idx].name.clone();
                         let card_title = board.columns[col_idx].cards[card_idx].title.clone();
-                        // Trash the file BEFORE removing from board (save_board deletes orphans)
+                        // Trash the file BEFORE removing from board. save_board does not
+                        // delete card files, so trashing is what removes it from the column.
                         match trash_card(kando_dir, &col_slug, &id, &card_title) {
                             Ok(entry) => {
                                 board.columns[col_idx].cards.remove(card_idx);
@@ -3639,20 +3974,29 @@ fn handle_confirm(
                     }
                 }
                 Mode::Confirm {
-                    on_confirm: ConfirmTarget::WipLimitMove { from_col, card_idx, to_col },
+                    on_confirm: ConfirmTarget::WipLimitMove { card_id, from_slug, to_slug },
                     ..
                 } => {
-                    let (from, ci, to) = (*from_col, *card_idx, *to_col);
-                    let card_id = board.columns[from].cards.get(ci)
-                        .map(|c| c.id.clone()).unwrap_or_default();
-                    let card_title = board.columns[from].cards.get(ci)
-                        .map(|c| c.title.clone()).unwrap_or_default();
+                    let card_id = card_id.clone();
+                    let from = board.columns.iter().position(|c| c.slug == *from_slug);
+                    let to = board.columns.iter().position(|c| c.slug == *to_slug);
+                    let found = from.zip(to).and_then(|(from, to)| {
+                        board.columns[from].cards.iter()
+                            .position(|c| c.id == card_id)
+                            .map(|ci| (from, ci, to))
+                    });
+                    let Some((from, ci, to)) = found else {
+                        state.notify_error("The card or column is no longer there; move cancelled");
+                        state.mode = Mode::Normal;
+                        return Ok(None);
+                    };
+                    let card_title = board.columns[from].cards[ci].title.clone();
                     let from_name = board.columns[from].name.clone();
                     let to_name = board.columns[to].name.clone();
                     board.move_card(from, ci, to);
                     board.columns[to].sort_cards();
                     state.focused_column = to;
-                    state.clamp_selection_filtered(board);
+                    select_card_by_id(state, board, &card_id);
                     save_board(kando_dir, board)?;
                     append_activity(kando_dir, "move", &card_id, &card_title,
                         &[("from", &from_name), ("to", &to_name)]);
@@ -3675,6 +4019,27 @@ fn handle_confirm(
                             return Ok(None);
                         }
                     };
+                    // The board may have changed since the prompt opened, so
+                    // apply the same rules as when it was opened. Removing the
+                    // directory deletes everything in it, so also refuse when
+                    // it holds card files this board does not know about.
+                    let col = &board.columns[col_idx];
+                    let refusal = if slug == "archive" {
+                        Some("The 'archive' column is reserved and cannot be removed".to_string())
+                    } else if board.columns.len() == 1 {
+                        Some("Cannot remove the last column".to_string())
+                    } else if !col.cards.is_empty() {
+                        Some(format!("Column has {} card(s); move them first", col.cards.len()))
+                    } else if column_dir_has_card_files(kando_dir, &slug) {
+                        Some("Column folder still holds card files; nothing was removed".to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = refusal {
+                        state.notify_error(msg);
+                        state.mode = Mode::Normal;
+                        return Ok(None);
+                    }
                     let name = board.columns[col_idx].name.clone();
                     let focused_slug = board.columns.get(state.focused_column).map(|c| c.slug.clone());
                     board.columns.remove(col_idx);
@@ -4399,7 +4764,11 @@ mod tests {
         let mut state = AppState::new();
         state.mode = Mode::Confirm {
             prompt: "Over WIP limit",
-            on_confirm: ConfirmTarget::WipLimitMove { from_col: 0, card_idx: 0, to_col: 1 },
+            on_confirm: ConfirmTarget::WipLimitMove {
+                card_id: "001".into(),
+                from_slug: "backlog".into(),
+                to_slug: "in-progress".into(),
+            },
         };
         let sync = handle_confirm(&mut board, &mut state, Action::Confirm, &kando_dir).unwrap();
         assert_eq!(sync.as_deref(), Some("Move card #001 \"Card\" from Backlog to In Progress"));
@@ -8421,5 +8790,636 @@ mod tests {
         let sync = handle_repeat_last(&mut board, &mut state, &kando_dir).unwrap();
         assert!(sync.is_none());
         assert_eq!(state.notification.as_deref(), Some("No card selected"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Reload, disk changes, background work, selection and confirmations
+    // -----------------------------------------------------------------------
+
+    use kando_core::board::storage::{BoardMode, load_board};
+    use kando_core::board::Priority;
+
+    fn local_ctx(dir: &tempfile::TempDir, kando_dir: &std::path::Path) -> BoardContext {
+        BoardContext {
+            kando_dir: kando_dir.to_path_buf(),
+            project_root: dir.path().to_path_buf(),
+            mode: BoardMode::Local,
+        }
+    }
+
+    /// A default board on disk with cards 1 ("a") and 2 ("b") in Backlog, loaded
+    /// the way the TUI does at startup.
+    fn watched_board() -> (tempfile::TempDir, std::path::PathBuf, Board, AppState) {
+        let (dir, kando_dir) = setup_kando_dir();
+        let mut board = load_board(&kando_dir).unwrap();
+        board.columns[0].cards.push(Card::new("1".into(), "a".into()));
+        board.columns[0].cards.push(Card::new("2".into(), "b".into()));
+        save_board(&kando_dir, &board).unwrap();
+        let mut state = AppState::new();
+        let board = load_initial_board(&mut state, &kando_dir).unwrap();
+        (dir, kando_dir, board, state)
+    }
+
+    /// Change the board on disk the way another kando process would.
+    fn edit_elsewhere(kando_dir: &std::path::Path, f: impl FnOnce(&mut Board)) {
+        let mut other = load_board(kando_dir).unwrap();
+        f(&mut other);
+        save_board(kando_dir, &other).unwrap();
+    }
+
+    fn selected_id(state: &AppState, board: &Board) -> Option<String> {
+        state.selected_card_ref(board).map(|c| c.id.clone())
+    }
+
+    // ── One reload path ──
+
+    #[test]
+    fn reload_after_columns_removed_on_disk_keeps_focus_in_range() {
+        let (_dir, kando_dir, mut board, mut state) = watched_board();
+        state.focused_column = 2; // Done
+        edit_elsewhere(&kando_dir, |b| b.columns.truncate(1));
+        assert_eq!(reload_board(&mut board, &mut state, &kando_dir), Reload::Done);
+        assert_eq!(board.columns.len(), 1);
+        assert!(state.focused_column < board.columns.len());
+        handle_navigation(&board, &mut state, Action::FocusNextColumn, false);
+        handle_navigation(&board, &mut state, Action::FocusPrevColumn, false);
+        assert_eq!(state.focused_column, 0);
+    }
+
+    #[test]
+    fn reload_keeps_card_selected_when_card_inserted_above() {
+        let (_dir, kando_dir, mut board, mut state) = watched_board();
+        let b_idx = board.columns[0].cards.iter().position(|c| c.id == "2").unwrap();
+        state.selected_card = b_idx;
+        edit_elsewhere(&kando_dir, |other| {
+            let mut card = Card::new("3".into(), "urgent".into());
+            card.priority = Priority::Urgent;
+            other.columns[0].cards.push(card);
+        });
+        reload_board(&mut board, &mut state, &kando_dir);
+        assert_eq!(board.columns[0].cards[0].id, "3");
+        assert_eq!(selected_id(&state, &board).as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn reload_follows_column_by_slug() {
+        let (_dir, kando_dir, mut board, mut state) = watched_board();
+        state.focused_column = 2; // Done
+        edit_elsewhere(&kando_dir, |b| {
+            b.columns.remove(0);
+            kando_core::board::normalize_column_orders(&mut b.columns);
+        });
+        reload_board(&mut board, &mut state, &kando_dir);
+        assert_eq!(board.columns[state.focused_column].slug, "done");
+    }
+
+    #[test]
+    fn reload_moves_focus_off_a_column_hidden_on_disk() {
+        let (_dir, kando_dir, mut board, mut state) = watched_board();
+        state.focused_column = 1; // In Progress
+        edit_elsewhere(&kando_dir, |b| b.columns[1].hidden = true);
+        reload_board(&mut board, &mut state, &kando_dir);
+        assert!(!board.columns[state.focused_column].hidden);
+        assert_eq!(state.focused_column, 0);
+    }
+
+    #[test]
+    fn reload_with_broken_config_keeps_board_and_shows_error() {
+        let (_dir, kando_dir, mut board, mut state) = watched_board();
+        std::fs::write(kando_dir.join("config.toml"), "this is [not toml").unwrap();
+        assert_eq!(reload_board(&mut board, &mut state, &kando_dir), Reload::Failed);
+        assert_eq!(board.columns[0].cards.len(), 2);
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+        assert!(state.notification.as_deref().unwrap().contains("Could not reload"));
+    }
+
+    #[test]
+    fn reload_board_action_with_broken_config_does_not_exit() {
+        let (dir, kando_dir, mut board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        std::fs::write(kando_dir.join("config.toml"), "this is [not toml").unwrap();
+        let mut terminal = test_terminal();
+        process_action(&mut board, &mut state, Action::ReloadBoard, &mut terminal, &ctx).unwrap();
+        assert_eq!(board.columns[0].cards.len(), 2);
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+    }
+
+    #[test]
+    fn reload_warns_about_skipped_cards_once_per_set() {
+        let (_dir, kando_dir, mut board, mut state) = watched_board();
+        std::fs::write(kando_dir.join("columns/backlog/broken.md"), "no frontmatter").unwrap();
+        assert_eq!(reload_board(&mut board, &mut state, &kando_dir), Reload::Warned);
+        let msg = state.notification.clone().unwrap();
+        assert!(msg.contains("1 card file") && msg.contains("kando doctor"), "{msg}");
+
+        state.notification = None;
+        assert_eq!(reload_board(&mut board, &mut state, &kando_dir), Reload::Done);
+        assert!(state.notification.is_none());
+
+        std::fs::write(kando_dir.join("columns/backlog/broken2.md"), "also broken").unwrap();
+        assert_eq!(reload_board(&mut board, &mut state, &kando_dir), Reload::Warned);
+        assert!(state.notification.as_deref().unwrap().contains("2 card files"));
+    }
+
+    #[test]
+    fn startup_load_reports_skipped_cards() {
+        let (_dir, kando_dir) = setup_kando_dir();
+        std::fs::write(kando_dir.join("columns/backlog/broken.md"), "no frontmatter").unwrap();
+        let mut state = AppState::new();
+        load_initial_board(&mut state, &kando_dir).unwrap();
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+        assert!(state.notification.as_deref().unwrap().contains("kando doctor"));
+    }
+
+    #[test]
+    fn startup_with_hidden_first_column_focuses_first_visible() {
+        let (_dir, kando_dir) = setup_kando_dir();
+        edit_elsewhere(&kando_dir, |b| b.columns[0].hidden = true);
+        let mut state = AppState::new();
+        let board = load_initial_board(&mut state, &kando_dir).unwrap();
+        assert_eq!(state.focused_column, 1);
+        assert!(!board.columns[state.focused_column].hidden);
+    }
+
+    #[test]
+    fn reload_records_fingerprint() {
+        let (_dir, kando_dir, mut board, mut state) = watched_board();
+        edit_elsewhere(&kando_dir, |b| b.columns[0].cards.push(Card::new("9".into(), "new".into())));
+        assert!(board_changed_on_disk(&state, &kando_dir));
+        reload_board(&mut board, &mut state, &kando_dir);
+        assert!(!board_changed_on_disk(&state, &kando_dir));
+    }
+
+    // ── Writes from other processes ──
+
+    #[test]
+    fn action_picks_up_card_added_on_disk() {
+        let (dir, kando_dir, mut board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        // Written by hand, as a user or script might.
+        std::fs::write(
+            kando_dir.join("columns/backlog/50.md"),
+            "---\nid = \"50\"\ntitle = \"From elsewhere\"\ncreated = \"2025-06-01T10:00:00Z\"\nupdated = \"2025-06-01T10:00:00Z\"\n---\n",
+        )
+        .unwrap();
+        let mut terminal = test_terminal();
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        assert!(board.find_card("50").is_some());
+        assert!(kando_dir.join("columns/backlog/50.md").exists());
+        assert_eq!(state.notification.as_deref(), Some("Card moved"));
+    }
+
+    #[test]
+    fn external_title_edit_survives_tui_mutation_of_another_card() {
+        let (dir, kando_dir, mut board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        let b_idx = board.columns[0].cards.iter().position(|c| c.id == "2").unwrap();
+        state.selected_card = b_idx;
+        edit_elsewhere(&kando_dir, |other| {
+            let (c, i) = other.find_card("1").unwrap();
+            other.columns[c].cards[i].title = "a, edited somewhere else".into();
+        });
+        let mut terminal = test_terminal();
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        let on_disk = load_board(&kando_dir).unwrap();
+        let (c, i) = on_disk.find_card("1").unwrap();
+        assert_eq!(on_disk.columns[c].cards[i].title, "a, edited somewhere else");
+        let (c, _) = on_disk.find_card("2").unwrap();
+        assert_eq!(on_disk.columns[c].slug, "in-progress");
+    }
+
+    #[test]
+    fn action_in_prompt_is_cancelled_when_board_changed() {
+        let (dir, kando_dir, mut board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        state.mode = Mode::Confirm {
+            prompt: "Delete card?",
+            on_confirm: ConfirmTarget::DeleteCard("1".into()),
+        };
+        edit_elsewhere(&kando_dir, |b| b.columns[0].cards.push(Card::new("9".into(), "new".into())));
+        let mut terminal = test_terminal();
+        process_action(&mut board, &mut state, Action::Confirm, &mut terminal, &ctx).unwrap();
+        assert!(matches!(state.mode, Mode::Normal));
+        assert!(board.find_card("1").is_some());
+        assert!(board.find_card("9").is_some());
+        assert!(kando_dir.join("columns/backlog/1.md").exists());
+        assert_eq!(state.notification.as_deref(), Some("Board changed on disk; action cancelled"));
+    }
+
+    #[test]
+    fn prompt_action_runs_when_board_is_untouched() {
+        let (dir, kando_dir, mut board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        state.mode = Mode::Input {
+            prompt: "New card",
+            buf: TextBuffer::empty(),
+            on_confirm: InputTarget::NewCardTitle,
+            completion: None,
+        };
+        let mut terminal = test_terminal();
+        process_action(&mut board, &mut state, Action::InputChar('x'), &mut terminal, &ctx).unwrap();
+        assert!(matches!(&state.mode, Mode::Input { buf, .. } if buf.input == "x"));
+        assert!(state.notification.is_none());
+    }
+
+    #[test]
+    fn prompt_action_runs_when_no_board_is_watched() {
+        // In-memory board over a directory that does not exist: nothing is
+        // watched, so nothing is reloaded or cancelled.
+        let mut board = test_board(&[("A", &["c1"])]);
+        let mut state = AppState::new();
+        state.mode = Mode::Input {
+            prompt: "New card",
+            buf: TextBuffer::empty(),
+            on_confirm: InputTarget::NewCardTitle,
+            completion: None,
+        };
+        let ctx = BoardContext {
+            kando_dir: fake_dir().to_path_buf(),
+            project_root: fake_dir().to_path_buf(),
+            mode: BoardMode::Local,
+        };
+        let mut terminal = test_terminal();
+        process_action(&mut board, &mut state, Action::InputChar('x'), &mut terminal, &ctx).unwrap();
+        assert!(matches!(&state.mode, Mode::Input { buf, .. } if buf.input == "x"));
+        assert!(state.disk_fingerprint.is_none());
+        assert_eq!(board.columns[0].cards.len(), 1);
+    }
+
+    #[test]
+    fn own_save_is_not_seen_as_a_change_on_disk() {
+        let (dir, kando_dir, mut board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        let mut terminal = test_terminal();
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        assert!(!board_changed_on_disk(&state, &kando_dir));
+    }
+
+    // ── Background work only in Normal mode ──
+
+    fn stale_card_board() -> (tempfile::TempDir, std::path::PathBuf, Board, AppState) {
+        let (dir, kando_dir) = setup_kando_dir();
+        let mut board = load_board(&kando_dir).unwrap();
+        let mut card = Card::new("1".into(), "stale".into());
+        card.updated = Utc::now() - chrono::Duration::days(90);
+        board.columns[0].cards.push(card);
+        save_board(&kando_dir, &board).unwrap();
+        let mut state = AppState::new();
+        let board = load_initial_board(&mut state, &kando_dir).unwrap();
+        (dir, kando_dir, board, state)
+    }
+
+    #[test]
+    fn auto_close_waits_for_normal_mode() {
+        let (dir, kando_dir, mut board, mut state) = stale_card_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        let start = Instant::now();
+        let mut timers = BackgroundTimers::new(start);
+        let later = start + AUTO_CLOSE_INTERVAL + Duration::from_secs(1);
+
+        state.mode = Mode::Input {
+            prompt: "Tags (comma-separated)",
+            buf: TextBuffer::empty(),
+            on_confirm: InputTarget::EditTags,
+            completion: None,
+        };
+        background_tick(&mut board, &mut state, &ctx, &mut timers, later).unwrap();
+        assert_eq!(board.columns[0].cards.len(), 1, "auto-close ran under a prompt");
+        assert_eq!(timers.last_auto_close, start, "timer should stay due");
+
+        state.mode = Mode::Normal;
+        background_tick(&mut board, &mut state, &ctx, &mut timers, later).unwrap();
+        assert!(board.columns[0].cards.is_empty());
+        let archive = board.columns.iter().find(|c| c.slug == "archive").unwrap();
+        assert_eq!(archive.cards[0].id, "1");
+        assert_eq!(timers.last_auto_close, later);
+        assert!(!board_changed_on_disk(&state, &kando_dir));
+    }
+
+    #[test]
+    fn disk_check_reloads_only_in_normal_mode() {
+        let (dir, kando_dir, mut board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        let start = Instant::now();
+        let mut timers = BackgroundTimers::new(start);
+        let later = start + DISK_CHECK_INTERVAL;
+        edit_elsewhere(&kando_dir, |b| b.columns[0].cards.push(Card::new("9".into(), "new".into())));
+
+        state.mode = Mode::Help { scroll: 0, page: HelpPage::Keybindings };
+        background_tick(&mut board, &mut state, &ctx, &mut timers, later).unwrap();
+        assert!(board.find_card("9").is_none());
+
+        state.mode = Mode::Normal;
+        background_tick(&mut board, &mut state, &ctx, &mut timers, later).unwrap();
+        assert!(board.find_card("9").is_some());
+    }
+
+    #[test]
+    fn sync_conflict_is_shown_once_per_occurrence() {
+        let (dir, kando_dir, mut board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        let conflict = "Local and remote changes to the board conflict. Nothing was merged.";
+        state.sync_state = Some(SyncState {
+            shadow_path: dir.path().join("no-shadow"),
+            branch: "kando".into(),
+            online: false,
+            last_error: Some(conflict.into()),
+        });
+        let start = Instant::now();
+        // Sync is not due, so no git command runs.
+        let mut timers = BackgroundTimers::new(start);
+        background_tick(&mut board, &mut state, &ctx, &mut timers, start).unwrap();
+        assert_eq!(state.notification.as_deref(), Some(conflict));
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+
+        state.notification = None;
+        background_tick(&mut board, &mut state, &ctx, &mut timers, start).unwrap();
+        assert!(state.notification.is_none(), "conflict shown again");
+
+        // A successful sync clears the error; the next conflict is new.
+        state.sync_state.as_mut().unwrap().last_error = None;
+        background_tick(&mut board, &mut state, &ctx, &mut timers, start).unwrap();
+        state.sync_state.as_mut().unwrap().last_error = Some(conflict.into());
+        background_tick(&mut board, &mut state, &ctx, &mut timers, start).unwrap();
+        assert_eq!(state.notification.as_deref(), Some(conflict));
+    }
+
+    // ── Selection follows the card ──
+
+    /// Column A [a, b, c] and column B [x, y, z], saved in a temp dir.
+    fn two_column_board() -> (tempfile::TempDir, std::path::PathBuf, Board) {
+        let dir = tempfile::tempdir().unwrap();
+        let kando_dir = dir.path().join(".kando");
+        std::fs::create_dir_all(&kando_dir).unwrap();
+        let mut board = test_board(&[("A", &["a", "b", "c"]), ("B", &["x", "y", "z"])]);
+        // Distinct times so the sort order is the listed order.
+        let base = Utc::now() - chrono::Duration::hours(1);
+        for col in &mut board.columns {
+            let n = col.cards.len() as i64;
+            for (i, card) in col.cards.iter_mut().enumerate() {
+                card.updated = base + chrono::Duration::minutes(n - i as i64);
+            }
+            col.sort_cards();
+        }
+        save_board(&kando_dir, &board).unwrap();
+        (dir, kando_dir, board)
+    }
+
+    fn select_title(state: &mut AppState, board: &Board, title: &str) {
+        state.selected_card = board.columns[state.focused_column]
+            .cards
+            .iter()
+            .position(|c| c.title == title)
+            .unwrap();
+    }
+
+    fn selected_title(state: &AppState, board: &Board) -> String {
+        state.selected_card_ref(board).unwrap().title.clone()
+    }
+
+    #[test]
+    fn moved_card_stays_selected() {
+        let (_dir, kando_dir, mut board) = two_column_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "b");
+        try_move_card(&mut board, &mut state, true, &kando_dir).unwrap();
+        assert_eq!(state.focused_column, 1);
+        assert_eq!(selected_title(&state, &board), "b");
+    }
+
+    #[test]
+    fn card_moved_with_picker_stays_selected() {
+        let (_dir, kando_dir, mut board) = two_column_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "c");
+        state.mode = Mode::Picker {
+            title: "move to column",
+            items: vec![("B".into(), false)],
+            selected: 0,
+            target: PickerTarget::MoveToColumn,
+        };
+        handle_input_confirm(&mut board, &mut state, &kando_dir).unwrap();
+        assert_eq!(state.focused_column, 1);
+        assert_eq!(selected_title(&state, &board), "c");
+    }
+
+    #[test]
+    fn edited_tags_keep_third_card_selected() {
+        let (_dir, kando_dir, mut board) = two_column_board();
+        let mut state = AppState::new();
+        state.selected_card = 2;
+        let before = selected_title(&state, &board);
+        state.mode = Mode::Input {
+            prompt: "Tags (comma-separated)",
+            buf: TextBuffer::new("bug".into()),
+            on_confirm: InputTarget::EditTags,
+            completion: None,
+        };
+        handle_input_confirm(&mut board, &mut state, &kando_dir).unwrap();
+        assert_eq!(selected_title(&state, &board), before);
+        assert_eq!(state.selected_card_ref(&board).unwrap().tags, vec!["bug".to_string()]);
+    }
+
+    #[test]
+    fn priority_change_keeps_card_selected() {
+        let (_dir, kando_dir, mut board) = two_column_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "c");
+        state.mode = Mode::Picker {
+            title: "priority",
+            items: Vec::new(),
+            selected: Priority::ALL.iter().position(|p| *p == Priority::High).unwrap(),
+            target: PickerTarget::Priority,
+        };
+        handle_input_confirm(&mut board, &mut state, &kando_dir).unwrap();
+        assert_eq!(state.selected_card, 0);
+        assert_eq!(selected_title(&state, &board), "c");
+    }
+
+    #[test]
+    fn due_date_keeps_card_selected() {
+        let (_dir, kando_dir, mut board) = two_column_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "c");
+        apply_due_date(&mut board, &mut state, chrono::NaiveDate::from_ymd_opt(2030, 1, 1), &kando_dir).unwrap();
+        assert_eq!(selected_title(&state, &board), "c");
+    }
+
+    #[test]
+    fn repeated_blocker_keeps_card_selected() {
+        let (_dir, kando_dir, mut board) = two_column_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "c");
+        state.last_repeatable = Some(RepeatableAction::SetBlocked(Some("waiting".into())));
+        handle_repeat_last(&mut board, &mut state, &kando_dir).unwrap();
+        assert_eq!(selected_title(&state, &board), "c");
+        assert!(state.selected_card_ref(&board).unwrap().is_blocked());
+    }
+
+    #[test]
+    fn created_card_is_selected() {
+        let (_dir, kando_dir, mut board) = two_column_board();
+        let mut state = AppState::new();
+        state.selected_card = 1;
+        state.mode = Mode::Input {
+            prompt: "New card",
+            buf: TextBuffer::new("brand new".into()),
+            on_confirm: InputTarget::NewCardTitle,
+            completion: None,
+        };
+        handle_input_confirm(&mut board, &mut state, &kando_dir).unwrap();
+        assert_eq!(selected_title(&state, &board), "brand new");
+    }
+
+    #[test]
+    fn sort_keeps_card_selected() {
+        let (_dir, kando_dir, mut board) = two_column_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "c");
+        let idx = state.selected_card;
+        board.columns[0].cards[idx].title = "0 sorts first".into();
+        state.last_repeatable = Some(RepeatableAction::SortColumn("title".into()));
+        handle_repeat_last(&mut board, &mut state, &kando_dir).unwrap();
+        assert_eq!(state.selected_card, 0);
+        assert_eq!(selected_title(&state, &board), "0 sorts first");
+    }
+
+    #[test]
+    fn select_by_id_falls_back_to_filtered_clamp_when_hidden() {
+        let mut board = test_board(&[("A", &["a", "b", "c"])]);
+        board.columns[0].cards[0].tags = vec!["keep".into()];
+        let mut state = AppState::new();
+        state.active_tag_filters = vec!["keep".into()];
+        state.selected_card = 2;
+        let hidden_id = board.columns[0].cards[2].id.clone();
+        select_card_by_id(&mut state, &board, &hidden_id);
+        assert_eq!(state.selected_card, 0);
+    }
+
+    // ── Confirmations hold ids ──
+
+    /// Backlog [a, b] and an In Progress column that is at its WIP limit.
+    fn wip_board() -> (tempfile::TempDir, std::path::PathBuf, Board) {
+        let (dir, kando_dir) = setup_kando_dir();
+        let mut board = load_board(&kando_dir).unwrap();
+        board.columns[0].cards.push(Card::new("1".into(), "a".into()));
+        board.columns[0].cards.push(Card::new("2".into(), "b".into()));
+        board.columns[1].wip_limit = Some(1);
+        board.columns[1].cards.push(Card::new("3".into(), "busy".into()));
+        save_board(&kando_dir, &board).unwrap();
+        (dir, kando_dir, board)
+    }
+
+    #[test]
+    fn wip_confirm_moves_the_right_card_after_reorder() {
+        let (_dir, kando_dir, mut board) = wip_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "b");
+        try_move_card(&mut board, &mut state, true, &kando_dir).unwrap();
+        assert!(matches!(state.mode, Mode::Confirm { on_confirm: ConfirmTarget::WipLimitMove { .. }, .. }));
+        // The card the stored position pointed at is now a different card.
+        board.columns[0].cards.reverse();
+        handle_confirm(&mut board, &mut state, Action::Confirm, &kando_dir).unwrap();
+        let in_progress: Vec<&str> = board.columns[1].cards.iter().map(|c| c.title.as_str()).collect();
+        assert!(in_progress.contains(&"b"), "{in_progress:?}");
+        assert!(!in_progress.contains(&"a"), "{in_progress:?}");
+        assert_eq!(selected_title(&state, &board), "b");
+    }
+
+    #[test]
+    fn wip_confirm_is_cancelled_when_card_is_gone() {
+        let (_dir, kando_dir, mut board) = wip_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "b");
+        try_move_card(&mut board, &mut state, true, &kando_dir).unwrap();
+        board.columns[0].cards.retain(|c| c.title != "b");
+        let sync = handle_confirm(&mut board, &mut state, Action::Confirm, &kando_dir).unwrap();
+        assert!(sync.is_none());
+        assert!(matches!(state.mode, Mode::Normal));
+        assert_eq!(board.columns[1].cards.len(), 1);
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+    }
+
+    #[test]
+    fn wip_confirm_is_cancelled_when_column_is_gone() {
+        let (_dir, kando_dir, mut board) = wip_board();
+        let mut state = AppState::new();
+        select_title(&mut state, &board, "b");
+        try_move_card(&mut board, &mut state, true, &kando_dir).unwrap();
+        board.columns.remove(1);
+        let sync = handle_confirm(&mut board, &mut state, Action::Confirm, &kando_dir).unwrap();
+        assert!(sync.is_none());
+        assert_eq!(board.columns[0].cards.len(), 2);
+    }
+
+    #[test]
+    fn col_remove_confirm_cancelled_when_column_gained_a_card() {
+        let (_dir, kando_dir) = setup_kando_dir();
+        let mut board = load_board(&kando_dir).unwrap();
+        let ip = board.columns.iter().position(|c| c.slug == "in-progress").unwrap();
+        let mut state = AppState::new();
+        state.focused_column = ip;
+        state.mode = Mode::Confirm {
+            prompt: "Delete column?",
+            on_confirm: ConfirmTarget::ColRemove("in-progress".into()),
+        };
+        board.columns[ip].cards.push(Card::new("7".into(), "arrived".into()));
+        save_board(&kando_dir, &board).unwrap();
+        let sync = handle_confirm(&mut board, &mut state, Action::Confirm, &kando_dir).unwrap();
+        assert!(sync.is_none());
+        assert!(board.columns.iter().any(|c| c.slug == "in-progress"));
+        assert!(kando_dir.join("columns/in-progress/7.md").exists());
+        assert!(matches!(state.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn col_remove_confirm_refuses_when_folder_holds_card_files() {
+        let (_dir, kando_dir) = setup_kando_dir();
+        let mut board = load_board(&kando_dir).unwrap();
+        let stray = kando_dir.join("columns/in-progress/8.md");
+        std::fs::write(&stray, "written by another process").unwrap();
+        let mut state = AppState::new();
+        state.mode = Mode::Confirm {
+            prompt: "Delete column?",
+            on_confirm: ConfirmTarget::ColRemove("in-progress".into()),
+        };
+        let sync = handle_confirm(&mut board, &mut state, Action::Confirm, &kando_dir).unwrap();
+        assert!(sync.is_none());
+        assert!(stray.exists());
+        assert!(board.columns.iter().any(|c| c.slug == "in-progress"));
+    }
+
+    // ── Key handling ──
+
+    #[test]
+    fn only_key_presses_and_repeats_act() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let key = |kind| KeyEvent::new_with_kind(KeyCode::Char('j'), KeyModifiers::NONE, kind);
+        assert!(is_actionable_key(&key(KeyEventKind::Press)));
+        assert!(is_actionable_key(&key(KeyEventKind::Repeat)));
+        assert!(!is_actionable_key(&key(KeyEventKind::Release)));
+    }
+
+    // ── Sync errors are visible ──
+
+    #[test]
+    fn new_sync_error_is_notified_once() {
+        let mut state = AppState::new();
+        note_sync_error(&mut state, Some("push rejected"));
+        assert_eq!(state.notification.as_deref(), Some("push rejected"));
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+
+        state.notification = None;
+        note_sync_error(&mut state, Some("push rejected"));
+        assert!(state.notification.is_none());
+
+        note_sync_error(&mut state, Some("network down"));
+        assert_eq!(state.notification.as_deref(), Some("network down"));
+
+        state.notification = None;
+        note_sync_error(&mut state, None);
+        assert!(state.notification.is_none());
+        note_sync_error(&mut state, Some("network down"));
+        assert_eq!(state.notification.as_deref(), Some("network down"));
     }
 }
