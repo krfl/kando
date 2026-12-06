@@ -618,6 +618,49 @@ fn a_second_checkout_does_not_push_its_stale_board_over_the_remote() {
 }
 
 #[test]
+fn the_first_pull_on_a_new_shadow_takes_the_remote_board() {
+    // A board directory that has never synced, on a machine that has never
+    // had a shadow: the remote board wins and the local one is not mirrored
+    // over it.
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_kando = fresh.path().join(".kando");
+    std::fs::create_dir_all(fresh_kando.join("columns/backlog")).unwrap();
+
+    pull(&mut state, &fresh_kando);
+    assert!(
+        card_path(&state.shadow_path, "backlog", "1").exists(),
+        "the empty local board was mirrored over the shadow"
+    );
+    assert!(fresh_kando.join("columns/backlog/1.md").exists(), "the remote board did not arrive");
+}
+
+#[test]
+fn a_shadow_from_an_older_version_keeps_local_cards_on_the_first_pull() {
+    // Older versions kept no list of synced directories. The board that made
+    // the shadow has been syncing with it all along, so a card added since
+    // its last sync has to survive the pull.
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    let list = state.shadow_path.join(".git/kando-synced");
+    std::fs::remove_file(&list).expect("a new shadow should start with a list");
+
+    write_card(&f.kando_dir(), "backlog", "2", "Added before the first pull");
+    teammate_retitles_card_1(&f, "Theirs");
+
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Updated);
+    assert!(
+        card_path(&f.work, "backlog", "2").exists(),
+        "the card added before the pull was thrown away"
+    );
+    let first = std::fs::read_to_string(card_path(&f.work, "backlog", "1")).unwrap();
+    assert!(first.contains("Theirs"), "the teammate's edit did not arrive:\n{first}");
+    assert!(list.exists(), "the directory was not listed after its first pull");
+}
+
+#[test]
 fn a_conflicting_local_pull_reports_conflict_and_keeps_the_board() {
     let f = fixture("kando", true);
     let (mut state, _guard) = shadow_for(&f, "kando");

@@ -63,6 +63,10 @@ const LOCAL_CHANGES_MESSAGE: &str = "Local changes";
 /// per directory because two checkouts of one repo share a shadow, and a
 /// checkout that has never synced must not push its stale board over the
 /// remote one.
+///
+/// A new shadow starts with an empty list. A shadow with no list was cloned
+/// by a version that kept none, and its board counts as synced: it has been
+/// syncing with that shadow all along.
 const SYNCED_MARKER: &str = "kando-synced";
 
 /// Both sides only ever append to the activity log, so a union merge keeps
@@ -366,6 +370,7 @@ fn clone_shadow(remote_url: &str, shadow_path: &Path, branch: &str) -> Result<()
             .output();
     }
 
+    std::fs::write(shadow_path.join(".git").join(SYNCED_MARKER), "")?;
     Ok(())
 }
 
@@ -449,18 +454,23 @@ fn synced_key(kando_dir: &Path) -> String {
 }
 
 fn has_synced(shadow_path: &Path, kando_dir: &Path) -> bool {
-    let key = synced_key(kando_dir);
-    std::fs::read_to_string(shadow_path.join(".git").join(SYNCED_MARKER))
-        .is_ok_and(|content| content.lines().any(|l| l == key))
+    match std::fs::read_to_string(shadow_path.join(".git").join(SYNCED_MARKER)) {
+        Ok(content) => {
+            let key = synced_key(kando_dir);
+            content.lines().any(|l| l == key)
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn mark_synced(shadow_path: &Path, kando_dir: &Path) {
-    if has_synced(shadow_path, kando_dir) {
+    let path = shadow_path.join(".git").join(SYNCED_MARKER);
+    let key = synced_key(kando_dir);
+    let mut content = std::fs::read_to_string(&path).unwrap_or_default();
+    if content.lines().any(|l| l == key) {
         return;
     }
-    let path = shadow_path.join(".git").join(SYNCED_MARKER);
-    let mut content = std::fs::read_to_string(&path).unwrap_or_default();
-    content.push_str(&synced_key(kando_dir));
+    content.push_str(&key);
     content.push('\n');
     let _ = std::fs::write(path, content);
 }
@@ -620,7 +630,8 @@ fn push_if_ahead(state: &mut SyncState) -> PushOutcome {
 /// If this board directory has synced before, local edits in `.kando/` are
 /// first committed in the shadow so the copy back cannot throw them away. If
 /// it has not, that step is skipped and the remote board wins, as it should
-/// on a new machine. Nothing is copied back when the pull fails.
+/// on a new machine. See `SYNCED_MARKER` for what counts as synced. Nothing
+/// is copied back when the pull fails.
 pub fn pull(state: &mut SyncState, kando_dir: &Path) -> SyncStatus {
     if has_synced(&state.shadow_path, kando_dir)
         && mirror_and_commit(state, kando_dir, LOCAL_CHANGES_MESSAGE).is_err()
