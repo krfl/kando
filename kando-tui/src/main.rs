@@ -851,13 +851,15 @@ fn report_sync_pull(
         SyncStatus::Updated => println!("Pulled changes from remote."),
         SyncStatus::AlreadyUpToDate => println!("Already up to date."),
         SyncStatus::Offline => println!("Could not reach remote (offline)."),
-        SyncStatus::Conflict => bail!(
-            "{} Changes are saved locally and nothing was pushed.",
-            sync_state
-                .last_error
-                .as_deref()
-                .unwrap_or("Local and remote changes to the board conflict. Nothing was merged.")
-        ),
+        SyncStatus::Conflict => {
+            bail!(
+                "{} Changes are saved locally and nothing was pushed.",
+                sync_state
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("Local and remote changes to the board conflict. Nothing was merged.")
+            );
+        }
     }
     Ok(())
 }
@@ -877,10 +879,12 @@ fn report_sync_push(
             println!("Nothing to push.");
             Ok(())
         }
-        PushOutcome::Failed => bail!(
-            "push failed: {}\n  Changes are saved locally.",
-            sync_state.last_error.as_deref().unwrap_or("unknown error")
-        ),
+        PushOutcome::Failed => {
+            bail!(
+                "push failed: {}\n  Changes are saved locally.",
+                sync_state.last_error.as_deref().unwrap_or("unknown error")
+            );
+        }
     }
 }
 
@@ -2742,11 +2746,13 @@ fn cmd_col_move(cwd: &Path, column: &str, position: &str, json: bool) -> color_e
         "last" => len.saturating_sub(1),
         n => match n.parse::<usize>() {
             Ok(pos) if pos >= 1 && pos <= len => pos - 1,
-            _ => color_eyre::eyre::bail!(
-                "Invalid position: '{}'. Use left, right, first, last, or 1–{}",
-                n,
-                len
-            ),
+            _ => {
+                color_eyre::eyre::bail!(
+                    "Invalid position: '{}'. Use left, right, first, last, or 1–{}",
+                    n,
+                    len
+                );
+            }
         },
     };
 
@@ -3488,10 +3494,12 @@ fn cmd_migrate(cwd: &Path) -> color_eyre::Result<()> {
     let board = load_board(&local_kando_dir)?;
     let branch = match board.sync_branch.as_deref() {
         Some(b) => b.to_string(),
-        None => bail!(
-            "Board has no sync_branch configured. Migration only applies to git-synced boards.\n\
-             To enable sync first, run: kando init --git"
-        ),
+        None => {
+            bail!(
+                "Board has no sync_branch configured. Migration only applies to git-synced boards.\n\
+                 To enable sync first, run: kando init --git"
+            );
+        }
     };
 
     // Step 3: Initialize shadow clone
