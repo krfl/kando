@@ -8,32 +8,74 @@
 //! error. The failure that actually costs a user their work, a board that syncs
 //! without complaint and loses a card, was invisible to all of it.
 //!
-//! `shadow_dir_for` resolves into the real user cache directory, keyed by a
-//! hash of the remote URL. Each test therefore uses its own temporary remote,
-//! so the hashes differ and tests cannot collide, and each wraps the shadow in
-//! a `ShadowGuard` that removes it afterwards.
+//! `shadow_dir_for` resolves into the user cache directory, keyed by a hash of
+//! the remote URL. `isolate` points HOME and the XDG directories at a temporary
+//! directory before any test runs, so the shadows land there and git sees no
+//! global or system config. Each test also uses its own temporary remote, so
+//! the hashes differ and tests cannot collide, and each wraps the shadow in a
+//! `ShadowGuard` that removes it afterwards.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Once, OnceLock};
 
 use kando_core::board::sync::{
     commit_and_push, commit_and_push_shadow, init_shadow, init_shadow_for_gitsync, pull,
-    pull_shadow, shadow_dir_for, SyncStatus,
+    pull_shadow, shadow_dir_for, PushOutcome, SyncError, SyncStatus,
 };
+
+/// Variables that would point git at another repository.
+const GIT_REDIRECT_VARS: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+];
+
+static ISOLATED_HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Give the whole test process a throwaway HOME, cache and config directory,
+/// and drop any identity or repository the caller's environment would hand to
+/// git. Every test calls this first; `Once` holds the others back until the
+/// variables are set, so nothing reads them while they change.
+fn isolate() -> &'static Path {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let root = tempfile::Builder::new()
+            .prefix("kando-git-sync-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: see above. Only this test binary's process is affected.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            for var in [
+                "GIT_AUTHOR_NAME",
+                "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+                "EMAIL",
+            ] {
+                std::env::remove_var(var);
+            }
+        }
+        ISOLATED_HOME.set(home).unwrap();
+    });
+    ISOLATED_HOME.get().unwrap()
+}
 
 /// Run git, and panic with its stderr when it fails.
 ///
 /// Identity is passed per-invocation rather than assumed from global config,
 /// which a CI runner generally does not have.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .args(["-c", "user.name=Kando Test"])
-        .args(["-c", "user.email=test@example.com"])
-        .args(["-c", "commit.gpgsign=false"])
-        .args(args)
-        .current_dir(dir)
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
+    let output = git_command(dir, args)
         .output()
         .unwrap_or_else(|e| panic!("could not run git {args:?}: {e}"));
     assert!(
@@ -43,6 +85,22 @@ fn git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The command behind `git`, for the few calls that are expected to fail.
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "user.name=Kando Test"])
+        .args(["-c", "user.email=test@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for var in GIT_REDIRECT_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
 }
 
 /// Give a repository an identity of its own, for the commits the production
@@ -92,6 +150,7 @@ impl Fixture {
 /// Pass `push: false` to leave the branch absent from the remote, which is the
 /// state a board is in before its first sync.
 fn fixture(branch: &str, push: bool) -> Fixture {
+    isolate();
     let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("remote.git");
     std::fs::create_dir(&remote).unwrap();
@@ -425,10 +484,508 @@ fn a_gitsync_pull_from_an_unreachable_remote_reports_offline() {
 
 #[test]
 fn shadow_dir_is_scoped_to_the_remote() {
+    isolate();
     // Two boards with different remotes must not share a shadow, or one would
     // overwrite the other's cards.
     assert_ne!(
         shadow_dir_for("git@github.com:krfl/one.git"),
         shadow_dir_for("git@github.com:krfl/two.git")
+    );
+}
+
+#[test]
+fn shadows_live_under_the_isolated_home() {
+    // If this ever fails, the other tests are writing to the real cache.
+    let home = isolate();
+    let shadow = shadow_dir_for("git@example.com:krfl/isolation.git");
+    assert!(
+        shadow.starts_with(home),
+        "{} is outside the test home {}",
+        shadow.display(),
+        home.display()
+    );
+}
+
+// ── Conflicts ────────────────────────────────────────────────────────────────
+
+/// A teammate rewrites card 1 and pushes it.
+fn teammate_retitles_card_1(f: &Fixture, title: &str) {
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    write_card(&mate.join(".kando"), "backlog", "1", title);
+    git(&mate, &["commit", "-am", "teammate edit"]);
+    git(&mate, &["push", "origin", "kando"]);
+}
+
+/// Assert the shadow is on its branch with no rebase, no changes and no
+/// conflict markers in card 1.
+fn assert_shadow_is_clean(shadow: &Path) {
+    assert!(!shadow.join(".git/rebase-merge").exists(), "rebase left in progress");
+    assert!(!shadow.join(".git/rebase-apply").exists(), "rebase left in progress");
+    assert_eq!(git(shadow, &["rev-parse", "--abbrev-ref", "HEAD"]), "kando");
+    assert_eq!(git(shadow, &["status", "--porcelain"]), "");
+    let card = std::fs::read_to_string(card_path(shadow, "backlog", "1")).unwrap();
+    assert!(!card.contains("<<<<<<<"), "conflict markers in the card:\n{card}");
+}
+
+#[test]
+fn a_conflicting_gitsync_pull_reports_conflict_and_leaves_no_rebase() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "1", "Ours");
+    git(&state.shadow_path, &["commit", "-am", "our edit"]);
+    teammate_retitles_card_1(&f, "Theirs");
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Conflict);
+    assert!(!state.online);
+    let err = state.last_error.clone().unwrap_or_default();
+    assert!(err.contains("conflict"), "unexpected error: {err:?}");
+
+    assert_shadow_is_clean(&state.shadow_path);
+    let card = std::fs::read_to_string(card_path(&state.shadow_path, "backlog", "1")).unwrap();
+    assert!(card.contains("Ours"), "our commit was lost:\n{card}");
+
+    // And the next pull is not stuck: it conflicts again rather than failing
+    // on a half-finished rebase.
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Conflict);
+    assert_shadow_is_clean(&state.shadow_path);
+}
+
+#[test]
+fn a_conflict_keeps_uncommitted_shadow_edits() {
+    // pull --autostash sets uncommitted edits aside before rebasing. Aborting
+    // the rebase has to bring them back.
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let shadow_kando = state.shadow_path.join(".kando");
+
+    write_card(&shadow_kando, "backlog", "1", "Ours");
+    write_card(&shadow_kando, "backlog", "3", "Committed");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "our edit"]);
+    write_card(&shadow_kando, "backlog", "3", "Not committed yet");
+    teammate_retitles_card_1(&f, "Theirs");
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Conflict);
+    assert!(!state.shadow_path.join(".git/rebase-merge").exists());
+    let card3 = std::fs::read_to_string(card_path(&state.shadow_path, "backlog", "3")).unwrap();
+    assert!(card3.contains("Not committed yet"), "uncommitted edit lost:\n{card3}");
+    assert_eq!(git(&state.shadow_path, &["stash", "list"]), "", "edit left in the stash");
+}
+
+#[test]
+fn uncommitted_shadow_edits_never_leave_conflict_markers() {
+    // Left uncommitted, this edit would be stashed by the pull. git then
+    // fast-forwards, fails to put the stash back, leaves conflict markers in
+    // the card and still exits 0. Committing it first turns that into an
+    // ordinary conflict, which is aborted cleanly.
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "1", "Ours, uncommitted");
+    teammate_retitles_card_1(&f, "Theirs");
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Conflict);
+    assert!(!state.online);
+    assert_shadow_is_clean(&state.shadow_path);
+    let card = std::fs::read_to_string(card_path(&state.shadow_path, "backlog", "1")).unwrap();
+    assert!(card.contains("Ours, uncommitted"), "our edit was lost:\n{card}");
+    assert!(!card.contains("<<<<<<<"), "conflict markers in the card:\n{card}");
+    assert_eq!(git(&state.shadow_path, &["stash", "list"]), "", "edit left in the stash");
+}
+
+#[test]
+fn a_second_checkout_does_not_push_its_stale_board_over_the_remote() {
+    // Two checkouts of one repo share a shadow. The first one syncing must
+    // not make the second one count as synced: its board would be mirrored
+    // into the shadow and delete the cards it does not have.
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::AlreadyUpToDate);
+    assert!(card_path(&state.shadow_path, "backlog", "1").exists());
+
+    let other = tempfile::tempdir().unwrap();
+    let other_kando = other.path().join(".kando");
+    std::fs::create_dir_all(other_kando.join("columns/backlog")).unwrap();
+
+    pull(&mut state, &other_kando);
+    assert!(
+        card_path(&state.shadow_path, "backlog", "1").exists(),
+        "the empty second board was mirrored over the shadow"
+    );
+    assert!(other_kando.join("columns/backlog/1.md").exists(), "second checkout did not get the board");
+}
+
+#[test]
+fn a_conflicting_local_pull_reports_conflict_and_keeps_the_board() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::AlreadyUpToDate);
+
+    write_card(&f.kando_dir(), "backlog", "1", "Ours");
+    teammate_retitles_card_1(&f, "Theirs");
+
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Conflict);
+    assert_shadow_is_clean(&state.shadow_path);
+    let local = std::fs::read_to_string(card_path(&f.work, "backlog", "1")).unwrap();
+    assert!(local.contains("Ours"), "the local edit was overwritten:\n{local}");
+    assert!(!local.contains("<<<<<<<"));
+}
+
+#[test]
+fn init_repairs_a_shadow_stuck_in_a_rebase() {
+    let f = fixture("kando", true);
+    let (state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    // Get the shadow stuck the way older versions left it.
+    write_card(&state.shadow_path.join(".kando"), "backlog", "1", "Ours");
+    git(&state.shadow_path, &["commit", "-am", "our edit"]);
+    teammate_retitles_card_1(&f, "Theirs");
+    let out = git_command(&state.shadow_path, &["pull", "--rebase", "--autostash"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "setup expected the pull to conflict");
+    assert!(state.shadow_path.join(".git/rebase-merge").exists());
+
+    let state = init_shadow_for_gitsync(&f.work, "kando").expect("init on a stuck shadow");
+    assert_shadow_is_clean(&state.shadow_path);
+}
+
+// ── Activity log ─────────────────────────────────────────────────────────────
+
+fn append_line(path: &Path, line: &str) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+/// A fixture whose board already has an activity log on the remote.
+fn fixture_with_log() -> Fixture {
+    let f = fixture("kando", true);
+    append_line(&f.kando_dir().join("activity.log"), r#"{"action":"start"}"#);
+    git(&f.work, &["add", "-A"]);
+    git(&f.work, &["commit", "-m", "log"]);
+    git(&f.work, &["push", "origin", "kando"]);
+    f
+}
+
+fn teammate_appends_to_log(f: &Fixture, line: &str) {
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    append_line(&mate.join(".kando/activity.log"), line);
+    git(&mate, &["commit", "-am", "teammate log"]);
+    git(&mate, &["push", "origin", "kando"]);
+}
+
+#[test]
+fn concurrent_activity_log_appends_merge_in_a_gitsync_shadow() {
+    let f = fixture_with_log();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    append_line(&state.shadow_path.join(".kando/activity.log"), r#"{"who":"us"}"#);
+    git(&state.shadow_path, &["commit", "-am", "our log"]);
+    teammate_appends_to_log(&f, r#"{"who":"them"}"#);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    let log = std::fs::read_to_string(state.shadow_path.join(".kando/activity.log")).unwrap();
+    assert!(log.contains(r#"{"who":"us"}"#), "{log}");
+    assert!(log.contains(r#"{"who":"them"}"#), "{log}");
+    assert!(!log.contains("<<<<<<<"), "{log}");
+
+    // The rule lives in .git/info, so nothing new is committed for it.
+    assert!(!state.shadow_path.join(".gitattributes").exists());
+}
+
+#[test]
+fn concurrent_activity_log_appends_merge_in_local_mode() {
+    let f = fixture_with_log();
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::AlreadyUpToDate);
+
+    append_line(&f.kando_dir().join("activity.log"), r#"{"who":"us"}"#);
+    teammate_appends_to_log(&f, r#"{"who":"them"}"#);
+
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Updated, "{:?}", state.last_error);
+    let log = std::fs::read_to_string(f.kando_dir().join("activity.log")).unwrap();
+    assert!(log.contains(r#"{"who":"us"}"#), "{log}");
+    assert!(log.contains(r#"{"who":"them"}"#), "{log}");
+}
+
+// ── Local mode pull keeps local work ─────────────────────────────────────────
+
+#[test]
+fn a_card_added_to_the_board_directly_survives_a_pull() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::AlreadyUpToDate);
+
+    // What `kando add` does in Local mode: write the file, sync nothing.
+    write_card(&f.kando_dir(), "backlog", "5", "Added by the CLI");
+
+    pull(&mut state, &f.kando_dir());
+    assert!(
+        card_path(&f.work, "backlog", "5").exists(),
+        "pull deleted a card that was never synced"
+    );
+    let committed = git(&state.shadow_path, &["show", "HEAD:.kando/columns/backlog/5.md"]);
+    assert!(committed.contains("Added by the CLI"));
+}
+
+#[test]
+fn local_toml_survives_the_first_pull_on_a_fresh_shadow() {
+    let f = fixture("kando", true);
+    std::fs::write(f.kando_dir().join(".gitignore"), "local.toml\nscratch/\n").unwrap();
+    git(&f.work, &["add", "-A"]);
+    git(&f.work, &["commit", "-m", "ignore local files"]);
+    git(&f.work, &["push", "origin", "kando"]);
+
+    std::fs::write(f.kando_dir().join("local.toml"), "focus_mode = true\n").unwrap();
+    std::fs::create_dir_all(f.kando_dir().join("scratch")).unwrap();
+    std::fs::write(f.kando_dir().join("scratch/notes.txt"), "mine").unwrap();
+
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    pull(&mut state, &f.kando_dir());
+
+    assert_eq!(
+        std::fs::read_to_string(f.kando_dir().join("local.toml")).unwrap(),
+        "focus_mode = true\n"
+    );
+    assert!(f.kando_dir().join("scratch/notes.txt").exists());
+
+    // Pushing and pulling again neither moves them into the shadow nor loses them.
+    commit_and_push(&mut state, &f.kando_dir(), "sync");
+    pull(&mut state, &f.kando_dir());
+    assert!(!state.shadow_path.join(".kando/local.toml").exists());
+    assert!(f.kando_dir().join("local.toml").exists());
+    assert!(f.kando_dir().join("scratch/notes.txt").exists());
+}
+
+#[test]
+fn a_remote_change_and_a_local_change_both_survive_one_pull() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::AlreadyUpToDate);
+
+    write_card(&f.kando_dir(), "backlog", "5", "Mine");
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    write_card(&mate.join(".kando"), "backlog", "7", "Theirs");
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-m", "add card 7"]);
+    git(&mate, &["push", "origin", "kando"]);
+
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Updated);
+    assert!(card_path(&f.work, "backlog", "5").exists(), "local card lost");
+    assert!(card_path(&f.work, "backlog", "7").exists(), "remote card missing");
+}
+
+#[test]
+fn local_changes_committed_by_pull_go_out_with_the_next_push() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    pull(&mut state, &f.kando_dir());
+
+    write_card(&f.kando_dir(), "backlog", "5", "Mine");
+    pull(&mut state, &f.kando_dir());
+
+    // Nothing is left to commit, but the commit pull made is still unpushed.
+    assert_eq!(
+        commit_and_push(&mut state, &f.kando_dir(), "sync"),
+        PushOutcome::Pushed,
+        "{:?}",
+        state.last_error
+    );
+    let fresh = f.clone_as("fresh");
+    git(&fresh, &["checkout", "kando"]);
+    assert!(card_path(&fresh, "backlog", "5").exists());
+}
+
+// ── Commit failures ──────────────────────────────────────────────────────────
+
+/// Leave the shadow with no identity at all. HOME is already empty, and
+/// useConfigOnly stops git from making one up from the host name.
+fn remove_identity(shadow: &Path) {
+    git(shadow, &["config", "--unset", "user.name"]);
+    git(shadow, &["config", "--unset", "user.email"]);
+    git(shadow, &["config", "user.useConfigOnly", "true"]);
+}
+
+#[test]
+fn a_failed_commit_is_reported_as_a_failure() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    remove_identity(&state.shadow_path);
+
+    write_card(&f.kando_dir(), "backlog", "2", "Unsaved work");
+    assert_eq!(
+        commit_and_push(&mut state, &f.kando_dir(), "add card 2"),
+        PushOutcome::Failed
+    );
+    assert!(!state.online, "a failed commit left sync looking healthy");
+    assert!(
+        state.last_error.as_deref().is_some_and(|e| !e.is_empty()),
+        "commit failed with nothing to tell the user"
+    );
+}
+
+#[test]
+fn a_failed_commit_in_a_gitsync_shadow_is_reported_as_a_failure() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    remove_identity(&state.shadow_path);
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "2", "Unsaved work");
+    assert_eq!(commit_and_push_shadow(&mut state, "add card 2"), PushOutcome::Failed);
+    assert!(!state.online);
+    assert!(state.last_error.as_deref().is_some_and(|e| !e.is_empty()));
+    assert!(state.shadow_path.join(".kando/columns/backlog/2.md").exists());
+}
+
+#[test]
+fn a_failed_git_add_is_reported_as_a_failure() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    // Another git process holding the index makes `git add` fail.
+    std::fs::write(state.shadow_path.join(".git/index.lock"), "").unwrap();
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "2", "Unsaved work");
+    assert_eq!(commit_and_push_shadow(&mut state, "add card 2"), PushOutcome::Failed);
+    assert!(!state.online);
+    let err = state.last_error.clone().unwrap_or_default();
+    assert!(err.contains("index.lock"), "unexpected error: {err:?}");
+}
+
+#[test]
+fn a_failed_commit_during_pull_leaves_the_board_alone() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    pull(&mut state, &f.kando_dir());
+    remove_identity(&state.shadow_path);
+
+    write_card(&f.kando_dir(), "backlog", "5", "Mine");
+    teammate_retitles_card_1(&f, "Theirs");
+
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Offline);
+    assert!(state.last_error.is_some());
+    assert!(card_path(&f.work, "backlog", "5").exists());
+    let card1 = std::fs::read_to_string(card_path(&f.work, "backlog", "1")).unwrap();
+    assert!(card1.contains("First card"), "pull copied back after a failed commit");
+}
+
+// ── Hardening ────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_invalid_branch_is_rejected_before_anything_is_cloned() {
+    let f = fixture("kando", true);
+    let shadow = shadow_dir_for(&f.remote.to_string_lossy());
+    let _guard = ShadowGuard(shadow.clone());
+
+    for bad in ["--force", "-f", "a b", ""] {
+        assert!(
+            matches!(init_shadow(&f.kando_dir(), bad), Err(SyncError::InvalidBranch { .. })),
+            "init_shadow accepted {bad:?}"
+        );
+        assert!(
+            matches!(init_shadow_for_gitsync(&f.work, bad), Err(SyncError::InvalidBranch { .. })),
+            "init_shadow_for_gitsync accepted {bad:?}"
+        );
+    }
+    assert!(!shadow.exists(), "a shadow was created for an invalid branch");
+}
+
+#[test]
+fn a_locally_created_branch_gets_an_upstream_on_first_push() {
+    let f = fixture("kando", false);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+
+    write_card(&f.kando_dir(), "backlog", "2", "Second card");
+    assert_eq!(
+        commit_and_push(&mut state, &f.kando_dir(), "first sync"),
+        PushOutcome::Pushed
+    );
+    assert_eq!(
+        git(&state.shadow_path, &["rev-parse", "--abbrev-ref", "kando@{upstream}"]),
+        "origin/kando"
+    );
+
+    // With the upstream set, a teammate's card arrives on the next pull.
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    write_card(&mate.join(".kando"), "backlog", "7", "From a teammate");
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-m", "add card 7"]);
+    git(&mate, &["push", "origin", "kando"]);
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Updated);
+    assert!(card_path(&f.work, "backlog", "7").exists());
+}
+
+#[test]
+fn an_unreadable_shadow_remote_keeps_the_shadow() {
+    // The shadow can hold commits that never reached the remote. Failing to
+    // read its remote is no reason to delete it.
+    let f = fixture("kando", true);
+    let (state, _guard) = gitsync_shadow_for(&f, "kando");
+    write_card(&state.shadow_path.join(".kando"), "backlog", "9", "Unpushed");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "unpushed"]);
+    git(&state.shadow_path, &["remote", "remove", "origin"]);
+
+    assert!(init_shadow_for_gitsync(&f.work, "kando").is_err());
+    assert!(init_shadow(&f.kando_dir(), "kando").is_err());
+    assert!(state.shadow_path.join(".kando/columns/backlog/9.md").exists());
+    assert_eq!(git(&state.shadow_path, &["log", "-1", "--format=%s"]), "unpushed");
+}
+
+#[test]
+fn a_git_dir_in_the_environment_does_not_redirect_sync() {
+    // GIT_DIR has to be in the environment kando starts with, and setting it in
+    // this process would leak into every other test. Run the real check in a
+    // child test process that starts with it set.
+    isolate();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "inherited_git_dir_child", "--ignored", "--test-threads=1"])
+        .env("GIT_DIR", "/nonexistent/kando-bogus-git-dir")
+        .env("GIT_WORK_TREE", "/nonexistent/kando-bogus-work-tree")
+        .env("GIT_INDEX_FILE", "/nonexistent/kando-bogus-index")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child test failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "run by a_git_dir_in_the_environment_does_not_redirect_sync"]
+fn inherited_git_dir_child() {
+    if std::env::var_os("GIT_DIR").is_none() {
+        return;
+    }
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    write_card(&mate.join(".kando"), "backlog", "7", "From a teammate");
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-m", "add card 7"]);
+    git(&mate, &["push", "origin", "kando"]);
+
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Updated, "{:?}", state.last_error);
+    assert!(card_path(&f.work, "backlog", "7").exists());
+
+    write_card(&f.kando_dir(), "backlog", "8", "Ours");
+    assert_eq!(
+        commit_and_push(&mut state, &f.kando_dir(), "add card 8"),
+        PushOutcome::Pushed,
+        "{:?}",
+        state.last_error
     );
 }

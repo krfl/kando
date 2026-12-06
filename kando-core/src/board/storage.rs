@@ -68,6 +68,15 @@ pub enum StorageError {
     InvalidCard { path: PathBuf, reason: String },
     #[error("invalid slug: {0:?} (must be lowercase alphanumeric and hyphens)")]
     InvalidSlug(String),
+    #[error("trash metadata {path} could not be parsed and was left untouched: {reason}")]
+    InvalidTrashMeta { path: PathBuf, reason: String },
+}
+
+/// A card file that `load_board_report` could not use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedCard {
+    pub path: PathBuf,
+    pub reason: String,
 }
 
 /// Validate that a slug is safe for use as a directory name.
@@ -285,7 +294,7 @@ pub fn init_board_at(kando_dir: &Path, name: &str, sync_branch: Option<&str>) ->
         columns: cols,
     };
     let config_str = toml::to_string_pretty(&config)?;
-    fs::write(kando_dir.join("config.toml"), config_str)?;
+    write_atomic(&kando_dir.join("config.toml"), &config_str)?;
 
     save_local_config(kando_dir, &crate::config::LocalConfig::default())?;
 
@@ -298,41 +307,111 @@ pub fn init_board(root: &Path, name: &str, sync_branch: Option<&str>) -> Result<
 }
 
 /// Load the full board from a .kando directory.
+///
+/// Card files that cannot be used are skipped with a warning on stderr. Use
+/// [`load_board_report`] to get the list instead.
 pub fn load_board(kando_dir: &Path) -> Result<Board, StorageError> {
+    let (board, skipped) = load_board_report(kando_dir)?;
+    for s in &skipped {
+        eprintln!("Warning: skipping invalid card {}: {}", s.path.display(), s.reason);
+    }
+    Ok(board)
+}
+
+/// The `.md` files in a directory, sorted by file name so loads are deterministic.
+fn sorted_md_files(dir: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            paths.push(path);
+        }
+    }
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(paths)
+}
+
+fn file_stem_is(path: &Path, id: &str) -> bool {
+    path.file_stem().and_then(|s| s.to_str()) == Some(id)
+}
+
+/// Load the full board and report every card file that was skipped.
+///
+/// A file is skipped when it does not parse as a card, or when another file
+/// already supplied the same card id. For duplicates the file named after the
+/// id wins. If both or neither are named that way, the one updated most
+/// recently wins, which is the right copy after a move that was cut short. On
+/// a tie the first one wins, in column order from `config.toml` and then by
+/// file name.
+pub fn load_board_report(kando_dir: &Path) -> Result<(Board, Vec<SkippedCard>), StorageError> {
     let config_path = kando_dir.join("config.toml");
     let config_str = fs::read_to_string(&config_path)?;
     let config: BoardConfig = toml::from_str(&config_str)?;
 
     let columns_dir = kando_dir.join("columns");
-    let mut columns = Vec::new();
+    let mut skipped = Vec::new();
 
+    // Load every column first so duplicate ids can be resolved across columns.
+    let mut loaded: Vec<Vec<(PathBuf, Card)>> = Vec::new();
     for col_config in &config.columns {
         validate_slug(&col_config.slug)?;
         let col_dir = columns_dir.join(&col_config.slug);
-        // Load cards
         let mut cards = Vec::new();
         if col_dir.exists() {
-            for entry in fs::read_dir(&col_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                    match load_card(&path) {
-                        Ok(card) => cards.push(card),
-                        Err(e) => {
-                            eprintln!("Warning: skipping invalid card {}: {e}", path.display());
-                        }
+            for path in sorted_md_files(&col_dir)? {
+                match load_card(&path) {
+                    Ok(card) => cards.push((path, card)),
+                    Err(e) => {
+                        let reason = match e {
+                            StorageError::InvalidCard { reason, .. } => reason,
+                            other => other.to_string(),
+                        };
+                        skipped.push(SkippedCard { path, reason });
                     }
                 }
             }
         }
+        loaded.push(cards);
+    }
 
+    // For each id, the (column, index) of the file that is kept.
+    let mut winners: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::new();
+    for (ci, cards) in loaded.iter().enumerate() {
+        for (i, (path, card)) in cards.iter().enumerate() {
+            match winners.get(&card.id) {
+                None => {
+                    winners.insert(card.id.clone(), (ci, i));
+                }
+                Some(&(wc, wi)) => {
+                    let (current_path, current) = &loaded[wc][wi];
+                    let current_rank = (file_stem_is(current_path, &card.id), current.updated);
+                    let rank = (file_stem_is(path, &card.id), card.updated);
+                    if rank > current_rank {
+                        winners.insert(card.id.clone(), (ci, i));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut columns = Vec::new();
+    for (ci, (col_config, cards)) in config.columns.iter().zip(loaded).enumerate() {
+        let mut kept = Vec::new();
+        for (i, (path, card)) in cards.into_iter().enumerate() {
+            if winners.get(&card.id) == Some(&(ci, i)) {
+                kept.push(card);
+            } else {
+                skipped.push(SkippedCard { path, reason: "duplicate id".into() });
+            }
+        }
         let mut col = Column {
             slug: col_config.slug.clone(),
             name: slug_to_name(&col_config.slug),
             order: col_config.order,
             wip_limit: col_config.wip_limit,
             hidden: col_config.hidden.unwrap_or(false),
-            cards,
+            cards: kept,
         };
         col.sort_cards();
         columns.push(col);
@@ -346,29 +425,137 @@ pub fn load_board(kando_dir: &Path) -> Result<Board, StorageError> {
         .as_deref()
         .and_then(|s| s.parse::<DateTime<Utc>>().ok());
 
-    Ok(Board {
+    // Never hand out an id that a card on disk or in the trash already uses,
+    // even if config.toml fell behind (an older save or a hand edit).
+    let mut next_card_id = config.board.next_card_id;
+    let trash = load_trash_meta(kando_dir);
+    let ids = columns
+        .iter()
+        .flat_map(|c| c.cards.iter().map(|card| card.id.as_str()))
+        .chain(trash.entries.iter().map(|e| e.id.as_str()));
+    for id in ids {
+        if let Ok(n) = id.parse::<u32>() {
+            if n >= next_card_id {
+                next_card_id = n.saturating_add(1);
+            }
+        }
+    }
+
+    let board = Board {
         name: config.board.name,
-        next_card_id: config.board.next_card_id,
+        next_card_id,
         policies: config.board.policies,
         sync_branch: config.board.sync_branch,
         nerd_font: config.board.nerd_font,
         created_at,
         columns,
-    })
+    };
+    Ok((board, skipped))
+}
+
+/// Write a file by writing a temp file next to it and renaming it into place,
+/// so a crash or a full disk never leaves a half written file behind. The temp
+/// name starts with `.` and does not end in `.md`, so it can never be loaded as
+/// a card.
+fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, contents) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The `next_card_id` currently in `config.toml`, if it can be read.
+fn next_card_id_on_disk(kando_dir: &Path) -> Option<u32> {
+    let content = fs::read_to_string(kando_dir.join("config.toml")).ok()?;
+    let table: toml::Table = toml::from_str(&content).ok()?;
+    let n = table.get("board")?.get("next_card_id")?.as_integer()?;
+    u32::try_from(n).ok()
+}
+
+/// True when `path` is the leftover file of a card that now lives in another
+/// column, which is the only kind of file `save_board` may delete.
+fn is_moved_card_leftover(
+    path: &Path,
+    col_slug: &str,
+    card_columns: &std::collections::HashMap<&str, (&str, DateTime<Utc>)>,
+) -> bool {
+    let Ok(card) = load_card(path) else {
+        return false;
+    };
+    if !file_stem_is(path, &card.id) {
+        return false;
+    }
+    // A copy that is newer than the card in memory was written by someone
+    // else after this board was loaded, so it is not ours to remove.
+    matches!(
+        card_columns.get(card.id.as_str()),
+        Some((slug, updated)) if *slug != col_slug && card.updated <= *updated
+    )
 }
 
 /// Save the full board back to the .kando directory.
 ///
-/// WARNING: this is destructive. Any card file on disk that isn't present in
-/// `board` gets deleted (see the per-column cleanup below), so `board` has to be
-/// a freshly loaded and fully mutated board. Saving a stale or partial board
-/// will silently drop cards. Every mutation path must be load -> mutate -> save.
+/// WARNING: every card in `board` is written over what is on disk, so a stale
+/// board still overwrites newer edits to the cards it knows about.
+///
+/// Files `board` does not know about are left alone: unparseable files, other
+/// markdown and cards someone else added. The one exception is the old file
+/// of a card that moved to another column (see `is_moved_card_leftover`). So
+/// dropping a card from `board` does not delete it. Use [`trash_card`] for
+/// that, and [`remove_column_dir`] to remove a whole column.
+///
+/// Cards are written first, then the leftovers of moved cards are removed and
+/// `config.toml` is written last, so a failure part way through never leaves a
+/// card with no file on disk.
 pub fn save_board(kando_dir: &Path, board: &Board) -> Result<(), StorageError> {
     let columns_dir = kando_dir.join("columns");
 
     // Validate all slugs before doing any work or allocating.
     for col in &board.columns {
         validate_slug(&col.slug)?;
+    }
+
+    // Write card files (skip unchanged cards)
+    for col in &board.columns {
+        let col_dir = columns_dir.join(&col.slug);
+        fs::create_dir_all(&col_dir)?;
+        for card in &col.cards {
+            let card_path = col_dir.join(format!("{}.md", card.id));
+            let content = serialize_card(card);
+            let needs_write = match fs::read_to_string(&card_path) {
+                Ok(existing) => existing.replace("\r\n", "\n") != content,
+                Err(_) => true,
+            };
+            if needs_write {
+                write_atomic(&card_path, &content)?;
+            }
+        }
+    }
+
+    // Remove the old files of cards that moved to another column.
+    let card_columns: std::collections::HashMap<&str, (&str, DateTime<Utc>)> = board
+        .columns
+        .iter()
+        .flat_map(|col| col.cards.iter().map(move |c| (c.id.as_str(), (col.slug.as_str(), c.updated))))
+        .collect();
+    for col in &board.columns {
+        let col_dir = columns_dir.join(&col.slug);
+        let current: std::collections::HashSet<String> =
+            col.cards.iter().map(|c| format!("{}.md", c.id)).collect();
+        for path in sorted_md_files(&col_dir)? {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if !current.contains(&name) && is_moved_card_leftover(&path, &col.slug, &card_columns) {
+                fs::remove_file(&path)?;
+            }
+        }
     }
 
     // Build config
@@ -384,10 +571,14 @@ pub fn save_board(kando_dir: &Path, board: &Board) -> Result<(), StorageError> {
         })
         .collect();
 
+    // Another process may have handed out ids since `board` was loaded.
+    let next_card_id = next_card_id_on_disk(kando_dir)
+        .map_or(board.next_card_id, |n| n.max(board.next_card_id));
+
     let config = BoardConfig {
         board: BoardSection {
             name: board.name.clone(),
-            next_card_id: board.next_card_id,
+            next_card_id,
             policies: board.policies.clone(),
             sync_branch: board.sync_branch.clone(),
             nerd_font: board.nerd_font,
@@ -396,41 +587,58 @@ pub fn save_board(kando_dir: &Path, board: &Board) -> Result<(), StorageError> {
         columns: column_configs,
     };
     let config_str = toml::to_string_pretty(&config)?;
-    fs::write(kando_dir.join("config.toml"), config_str)?;
+    write_atomic(&kando_dir.join("config.toml"), &config_str)?;
 
-    // Save each column
-    for col in &board.columns {
-        let col_dir = columns_dir.join(&col.slug);
-        fs::create_dir_all(&col_dir)?;
+    Ok(())
+}
 
-        // Remove card files that no longer exist in this column
-        if col_dir.exists() {
-            let current_ids: std::collections::HashSet<String> =
-                col.cards.iter().map(|c| format!("{}.md", c.id)).collect();
-            for entry in fs::read_dir(&col_dir)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with(".md") && !current_ids.contains(&name) {
-                    fs::remove_file(entry.path())?;
-                }
+/// A cheap value that changes when the board on disk changes.
+///
+/// Hashes the modified time and length of `config.toml` and the name, modified
+/// time and length of every `*.md` file in each directory under `columns/`. No
+/// file contents are read. Entries that cannot be read are hashed as a fixed
+/// marker, so a missing board still gives a stable value.
+pub fn board_fingerprint(kando_dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    fn hash_meta(path: &Path, h: &mut impl Hasher) {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                meta.len().hash(h);
+                meta.modified().ok().hash(h);
             }
-        }
-
-        // Write card files (skip unchanged cards)
-        for card in &col.cards {
-            let card_path = col_dir.join(format!("{}.md", card.id));
-            let content = serialize_card(card);
-            let needs_write = match fs::read_to_string(&card_path) {
-                Ok(existing) => existing.replace("\r\n", "\n") != content,
-                Err(_) => true,
-            };
-            if needs_write {
-                fs::write(&card_path, content)?;
-            }
+            Err(_) => u8::MAX.hash(h),
         }
     }
 
-    Ok(())
+    fn sorted_entries(dir: &Path) -> Option<Vec<PathBuf>> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        paths.sort();
+        Some(paths)
+    }
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_meta(&kando_dir.join("config.toml"), &mut h);
+
+    let Some(col_dirs) = sorted_entries(&kando_dir.join("columns")) else {
+        u8::MAX.hash(&mut h);
+        return h.finish();
+    };
+    for col_dir in col_dirs.iter().filter(|p| p.is_dir()) {
+        col_dir.file_name().hash(&mut h);
+        let Some(files) = sorted_entries(col_dir) else {
+            u8::MAX.hash(&mut h);
+            continue;
+        };
+        for file in files.iter().filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md")) {
+            file.file_name().hash(&mut h);
+            hash_meta(file, &mut h);
+        }
+    }
+    h.finish()
 }
 
 /// Remove a column's on-disk directory (.kando/columns/{slug}/).
@@ -481,7 +689,7 @@ fn load_card(path: &Path) -> Result<Card, StorageError> {
         }
     })?;
 
-    let mut card: Card = toml::from_str(&frontmatter).map_err(|e| StorageError::InvalidCard {
+    let mut card: Card = parse_toml_lenient(&frontmatter).map_err(|e| StorageError::InvalidCard {
         path: path.to_path_buf(),
         reason: format!("invalid TOML: {e}"),
     })?;
@@ -498,6 +706,98 @@ fn load_card(path: &Path) -> Result<Card, StorageError> {
     Ok(card)
 }
 
+/// Parse frontmatter TOML, retrying once with the escapes older versions
+/// wrote rewritten into valid TOML. The next save writes the file back in the
+/// correct form. If the retry fails too, the original error is returned.
+fn parse_toml_lenient<T: serde::de::DeserializeOwned>(frontmatter: &str) -> Result<T, toml::de::Error> {
+    match toml::from_str(frontmatter) {
+        Ok(v) => Ok(v),
+        Err(e) => match fix_legacy_escapes(frontmatter) {
+            Some(fixed) => toml::from_str(&fixed).map_err(|_| e),
+            None => Err(e),
+        },
+    }
+}
+
+/// Rewrite the Rust Debug escapes that older versions wrote into strings
+/// (`\u{fe0f}` and `\0`) as TOML escapes. An escaped backslash is skipped as
+/// a pair, so `\\u{41}` stays a literal backslash followed by `u{41}`.
+/// Returns `None` when there was nothing to rewrite.
+fn fix_legacy_escapes(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut rest = s;
+    while let Some(pos) = rest.find('\\') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(tail) = after.strip_prefix('\\') {
+            out.push_str("\\\\");
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix('0') {
+            out.push_str("\\u0000");
+            changed = true;
+            rest = tail;
+        } else if let Some((code, tail)) = legacy_unicode_escape(after) {
+            if code <= 0xFFFF {
+                out.push_str(&format!("\\u{code:04X}"));
+            } else {
+                out.push_str(&format!("\\U{code:08X}"));
+            }
+            changed = true;
+            rest = tail;
+        } else {
+            out.push('\\');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// Parse `u{H..H}` (1 to 6 hex digits) at the start of `s`, returning the code
+/// point and the text after the closing brace.
+fn legacy_unicode_escape(s: &str) -> Option<(u32, &str)> {
+    let inner = s.strip_prefix("u{")?;
+    let end = inner.find('}')?;
+    let hex = &inner[..end];
+    if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code = u32::from_str_radix(hex, 16).ok()?;
+    Some((code, &inner[end + 1..]))
+}
+
+/// Quote `s` as a TOML basic string. Quotes, backslashes and control
+/// characters are escaped; everything else, including emoji, combining marks
+/// and other invisible characters, is written as is. Rust's `{:?}` is not a
+/// substitute: it writes `\u{fe0f}` style escapes that TOML rejects.
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_string_array(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|s| toml_string(s)).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
 /// Serialize a card to the frontmatter + markdown body format.
 ///
 /// The frontmatter is written by hand rather than through `toml::to_string` on
@@ -508,8 +808,8 @@ fn load_card(path: &Path) -> Result<Card, StorageError> {
 fn serialize_card(card: &Card) -> String {
     // Build frontmatter by hand to keep the field order stable (see fn doc).
     let mut fm = String::new();
-    fm.push_str(&format!("id = {:?}\n", card.id));
-    fm.push_str(&format!("title = {:?}\n", card.title));
+    fm.push_str(&format!("id = {}\n", toml_string(&card.id)));
+    fm.push_str(&format!("title = {}\n", toml_string(&card.title)));
     fm.push_str(&format!(
         "created = \"{}\"\n",
         card.created.format("%Y-%m-%dT%H:%M:%SZ")
@@ -518,19 +818,13 @@ fn serialize_card(card: &Card) -> String {
         "updated = \"{}\"\n",
         card.updated.format("%Y-%m-%dT%H:%M:%SZ")
     ));
-    fm.push_str(&format!("priority = {:?}\n", card.priority.as_str()));
-    if !card.tags.is_empty() {
-        let tags: Vec<String> = card.tags.iter().map(|t| format!("{t:?}")).collect();
-        fm.push_str(&format!("tags = [{}]\n", tags.join(", ")));
-    } else {
-        fm.push_str("tags = []\n");
-    }
+    fm.push_str(&format!("priority = {}\n", toml_string(card.priority.as_str())));
+    fm.push_str(&format!("tags = {}\n", toml_string_array(&card.tags)));
     if !card.assignees.is_empty() {
-        let assignees: Vec<String> = card.assignees.iter().map(|a| format!("{a:?}")).collect();
-        fm.push_str(&format!("assignees = [{}]\n", assignees.join(", ")));
+        fm.push_str(&format!("assignees = {}\n", toml_string_array(&card.assignees)));
     }
     if let Some(reason) = &card.blocked {
-        fm.push_str(&format!("blocked = {:?}\n", reason));
+        fm.push_str(&format!("blocked = {}\n", toml_string(reason)));
     }
     if let Some(due) = card.due {
         fm.push_str(&format!("due = \"{}\"\n", due.format("%Y-%m-%d")));
@@ -565,9 +859,14 @@ fn serialize_card(card: &Card) -> String {
 /// Parse `---` delimited TOML frontmatter from a string.
 /// Returns (frontmatter, body).
 ///
-/// Normalizes `\r\n` to `\n` so files edited on Windows parse correctly.
+/// Normalizes `\r\n` to `\n` so files edited on Windows parse correctly, and
+/// ignores a leading byte order mark, which some editors add.
+///
+/// Only leading blank lines and trailing whitespace are dropped from the body,
+/// so a body that starts with an indented code block keeps its indent.
 fn parse_frontmatter(content: &str) -> Option<(String, String)> {
     let content = content.replace("\r\n", "\n");
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
     let content = content.trim_start();
     if !content.starts_with("---") {
         return None;
@@ -577,9 +876,15 @@ fn parse_frontmatter(content: &str) -> Option<(String, String)> {
     let end = after_first.find("\n---")?;
     let frontmatter = after_first[..end].to_string();
     let rest = &after_first[end + 4..];
-    let body = rest.strip_prefix('\n').unwrap_or(rest).to_string();
-    let body = body.trim().to_string();
-    Some((frontmatter, body))
+    let body = rest.strip_prefix('\n').unwrap_or(rest).trim_end();
+    let mut start = 0;
+    for line in body.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            break;
+        }
+        start += line.len();
+    }
+    Some((frontmatter, body[start..].to_string()))
 }
 
 // ── Serialization helpers for config/meta files ──
@@ -661,6 +966,10 @@ pub fn trash_card(
         .join("columns")
         .join(col_slug)
         .join(format!("{card_id}.md"));
+    // Read the metadata before moving anything, so a corrupt file stops the
+    // delete instead of being overwritten.
+    let mut meta = load_trash_meta_for_write(kando_dir)?;
+
     let dst_dir = trash_dir(kando_dir);
     fs::create_dir_all(&dst_dir)?;
     let dst = dst_dir.join(format!("{card_id}.md"));
@@ -679,7 +988,6 @@ pub fn trash_card(
     };
 
     // Append entry to _meta.toml
-    let mut meta = load_trash_meta(kando_dir);
     meta.entries.push(entry.clone());
     save_trash_meta(kando_dir, &meta)?;
 
@@ -695,8 +1003,15 @@ pub fn restore_card(
 ) -> Result<(), StorageError> {
     let src = trash_dir(kando_dir).join(format!("{card_id}.md"));
     let dst_dir = kando_dir.join("columns").join(target_col_slug);
-    fs::create_dir_all(&dst_dir)?;
     let dst = dst_dir.join(format!("{card_id}.md"));
+    if dst.exists() {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("card file {} already exists", dst.display()),
+        )));
+    }
+    let mut meta = load_trash_meta_for_write(kando_dir)?;
+    fs::create_dir_all(&dst_dir)?;
 
     if fs::rename(&src, &dst).is_err() {
         fs::copy(&src, &dst)?;
@@ -704,7 +1019,6 @@ pub fn restore_card(
     }
 
     // Remove from _meta.toml
-    let mut meta = load_trash_meta(kando_dir);
     meta.entries.retain(|e| e.id != card_id);
     save_trash_meta(kando_dir, &meta)?;
 
@@ -722,7 +1036,7 @@ pub fn purge_trash(kando_dir: &Path, max_age_days: u32) -> Result<Vec<String>, S
         return Ok(Vec::new());
     }
 
-    let mut meta = load_trash_meta(kando_dir);
+    let mut meta = load_trash_meta_for_write(kando_dir)?;
     let now = Utc::now();
     let mut purged = Vec::new();
     let tdir = trash_dir(kando_dir);
@@ -756,12 +1070,27 @@ fn load_trash_meta(kando_dir: &Path) -> TrashMeta {
     }
 }
 
+/// Internal: load trash metadata before changing it. A missing file is an
+/// empty list, but a file that does not parse is an error, because writing an
+/// empty list back would orphan every card already in the trash.
+fn load_trash_meta_for_write(kando_dir: &Path) -> Result<TrashMeta, StorageError> {
+    let path = trash_meta_path(kando_dir);
+    match fs::read_to_string(&path) {
+        Ok(content) => toml::from_str(&content).map_err(|e| StorageError::InvalidTrashMeta {
+            path,
+            reason: e.to_string(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TrashMeta::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Internal: write trash metadata to disk.
 fn save_trash_meta(kando_dir: &Path, meta: &TrashMeta) -> Result<(), StorageError> {
     let dir = trash_dir(kando_dir);
     fs::create_dir_all(&dir)?;
     let content = toml::to_string_pretty(meta)?;
-    fs::write(trash_meta_path(kando_dir), content)?;
+    write_atomic(&trash_meta_path(kando_dir), &content)?;
     Ok(())
 }
 
@@ -867,7 +1196,7 @@ pub fn load_local_config(kando_dir: &Path) -> Result<crate::config::LocalConfig,
 /// gitignore failures are intentionally ignored so they never block the save.
 pub fn save_local_config(kando_dir: &Path, config: &crate::config::LocalConfig) -> Result<(), StorageError> {
     let content = toml::to_string_pretty(config)?;
-    fs::write(kando_dir.join("local.toml"), content)?;
+    write_atomic(&kando_dir.join("local.toml"), &content)?;
     let _ = ensure_local_gitignore(kando_dir); // best-effort
     Ok(())
 }
@@ -945,7 +1274,7 @@ pub fn load_template(path: &Path) -> Result<Template, StorageError> {
             reason: "missing or invalid TOML frontmatter".into(),
         }
     })?;
-    let mut tmpl: Template = toml::from_str(&frontmatter).map_err(|e| StorageError::InvalidCard {
+    let mut tmpl: Template = parse_toml_lenient(&frontmatter).map_err(|e| StorageError::InvalidCard {
         path: path.to_path_buf(),
         reason: format!("invalid TOML: {e}"),
     })?;
@@ -956,21 +1285,11 @@ pub fn load_template(path: &Path) -> Result<Template, StorageError> {
 /// Serialize a template to the frontmatter + markdown body format.
 pub fn serialize_template(tmpl: &Template) -> String {
     let mut fm = String::new();
-    fm.push_str(&format!("priority = {:?}\n", tmpl.priority.as_str()));
-    if !tmpl.tags.is_empty() {
-        let tags: Vec<String> = tmpl.tags.iter().map(|t| format!("{t:?}")).collect();
-        fm.push_str(&format!("tags = [{}]\n", tags.join(", ")));
-    } else {
-        fm.push_str("tags = []\n");
-    }
-    if !tmpl.assignees.is_empty() {
-        let assignees: Vec<String> = tmpl.assignees.iter().map(|a| format!("{a:?}")).collect();
-        fm.push_str(&format!("assignees = [{}]\n", assignees.join(", ")));
-    } else {
-        fm.push_str("assignees = []\n");
-    }
+    fm.push_str(&format!("priority = {}\n", toml_string(tmpl.priority.as_str())));
+    fm.push_str(&format!("tags = {}\n", toml_string_array(&tmpl.tags)));
+    fm.push_str(&format!("assignees = {}\n", toml_string_array(&tmpl.assignees)));
     if let Some(reason) = &tmpl.blocked {
-        fm.push_str(&format!("blocked = {:?}\n", reason));
+        fm.push_str(&format!("blocked = {}\n", toml_string(reason)));
     }
     if let Some(offset) = tmpl.due_offset_days {
         fm.push_str(&format!("due_offset_days = {offset}\n"));
@@ -997,7 +1316,7 @@ pub fn save_template(kando_dir: &Path, slug: &str, tmpl: &Template) -> Result<Pa
     fs::create_dir_all(&templates_dir)?;
     let path = templates_dir.join(format!("{slug}.md"));
     let content = serialize_template(tmpl);
-    fs::write(&path, content)?;
+    write_atomic(&path, &content)?;
     Ok(path)
 }
 
@@ -1033,7 +1352,7 @@ pub fn rename_template(kando_dir: &Path, old_slug: &str, new_slug: &str) -> Resu
     }
     let tmpl = load_template(&old_path)?;
     let content = serialize_template(&tmpl);
-    fs::write(&new_path, content)?;
+    write_atomic(&new_path, &content)?;
     if let Err(e) = fs::remove_file(&old_path) {
         // Clean up the new file to avoid duplicates.
         let _ = fs::remove_file(&new_path);
@@ -3119,5 +3438,569 @@ mod tests {
             StorageError::BrokenGitSync { .. } => {}
             other => panic!("Expected BrokenGitSync, got: {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Storage integrity
+    // -----------------------------------------------------------------------
+
+    /// Strings that Rust's Debug escaping turns into something TOML rejects,
+    /// plus the characters TOML itself needs escaped.
+    fn awkward_strings() -> Vec<&'static str> {
+        vec![
+            "Fix \u{26a0}\u{fe0f} warning",
+            "caf\u{65}\u{301}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "no\u{a0}break",
+            "zero\u{200b}width",
+            "esc\u{1b}[0m",
+            "del\u{7f}",
+            "nul\0byte",
+            "say \"hi\"",
+            "back\\slash",
+            "two\nlines",
+            "tab\there",
+        ]
+    }
+
+    fn board_with_one_card(title: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        let mut board = load_board(&kando_dir).unwrap();
+        let id = board.next_card_id();
+        board.columns[0].cards.push(Card::new(id, title.into()));
+        save_board(&kando_dir, &board).unwrap();
+        (dir, kando_dir)
+    }
+
+    fn write_card_file(kando_dir: &Path, col: &str, file: &str, id: &str, title: &str) {
+        let content = format!(
+            "---\nid = \"{id}\"\ntitle = \"{title}\"\ncreated = \"2025-01-01T00:00:00Z\"\nupdated = \"2025-01-01T00:00:00Z\"\n---\n"
+        );
+        fs::write(kando_dir.join("columns").join(col).join(file), content).unwrap();
+    }
+
+    #[test]
+    fn serialize_card_writes_valid_toml_for_awkward_strings() {
+        for s in awkward_strings() {
+            let mut card = Card::new("1".into(), s.into());
+            card.tags = vec![s.into(), "plain".into()];
+            card.assignees = vec![s.into()];
+            card.blocked = Some(s.into());
+            let serialized = serialize_card(&card);
+            let (fm, _) = parse_frontmatter(&serialized).unwrap();
+            // Plain toml::from_str, not the lenient reader, so the output
+            // itself has to be valid TOML.
+            let parsed: Card = toml::from_str(&fm)
+                .unwrap_or_else(|e| panic!("{s:?} wrote invalid TOML: {e}\n{fm}"));
+            assert_eq!(parsed.title, s);
+            assert_eq!(parsed.tags, vec![s.to_string(), "plain".to_string()]);
+            assert_eq!(parsed.assignees, vec![s.to_string()]);
+            assert_eq!(parsed.blocked.as_deref(), Some(s));
+        }
+    }
+
+    #[test]
+    fn serialize_template_writes_valid_toml_for_awkward_strings() {
+        for s in awkward_strings() {
+            let tmpl = Template {
+                priority: Priority::High,
+                tags: vec![s.into()],
+                assignees: vec![s.into(), "bob".into()],
+                blocked: Some(s.into()),
+                due_offset_days: None,
+                body: String::new(),
+            };
+            let serialized = serialize_template(&tmpl);
+            let (fm, _) = parse_frontmatter(&serialized).unwrap();
+            let parsed: Template = toml::from_str(&fm)
+                .unwrap_or_else(|e| panic!("{s:?} wrote invalid TOML: {e}\n{fm}"));
+            assert_eq!(parsed.tags, vec![s.to_string()]);
+            assert_eq!(parsed.assignees, vec![s.to_string(), "bob".to_string()]);
+            assert_eq!(parsed.blocked.as_deref(), Some(s));
+        }
+    }
+
+    #[test]
+    fn toml_string_writes_visible_chars_literally() {
+        assert_eq!(toml_string("\u{26a0}\u{fe0f}"), "\"\u{26a0}\u{fe0f}\"");
+        assert_eq!(toml_string("a\u{1b}b\u{7f}\0"), "\"a\\u001Bb\\u007F\\u0000\"");
+        assert_eq!(toml_string("\u{8}\t\n\u{c}\r"), "\"\\b\\t\\n\\f\\r\"");
+    }
+
+    #[test]
+    fn card_with_emoji_title_survives_the_next_save() {
+        // What `kando add "Fix ⚠️ warning"` then `kando add x` does. The first
+        // card has to be read back for the second save to keep it.
+        let (_dir, kando_dir) = board_with_one_card("Fix \u{26a0}\u{fe0f} warning");
+        let mut board = load_board(&kando_dir).unwrap();
+        assert_eq!(board.columns[0].cards.len(), 1);
+        let id = board.next_card_id();
+        board.columns[0].cards.push(Card::new(id, "x".into()));
+        save_board(&kando_dir, &board).unwrap();
+
+        let (reloaded, skipped) = load_board_report(&kando_dir).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let mut titles: Vec<&str> = reloaded.columns[0].cards.iter().map(|c| c.title.as_str()).collect();
+        titles.sort();
+        assert_eq!(titles, vec!["Fix \u{26a0}\u{fe0f} warning", "x"]);
+    }
+
+    #[test]
+    fn save_and_load_board_round_trips_awkward_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        let mut board = load_board(&kando_dir).unwrap();
+        for s in awkward_strings() {
+            let id = board.next_card_id();
+            let mut card = Card::new(id, s.into());
+            card.tags = vec![s.into()];
+            card.assignees = vec![s.into()];
+            card.blocked = Some(s.into());
+            board.columns[0].cards.push(card);
+        }
+        save_board(&kando_dir, &board).unwrap();
+
+        let (reloaded, skipped) = load_board_report(&kando_dir).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(reloaded.columns[0].cards.len(), awkward_strings().len());
+        for card in &reloaded.columns[0].cards {
+            assert_eq!(card.tags, vec![card.title.clone()]);
+            assert_eq!(card.assignees, vec![card.title.clone()]);
+            assert_eq!(card.blocked.as_deref(), Some(card.title.as_str()));
+        }
+    }
+
+    #[test]
+    fn load_card_reads_debug_escapes_written_by_older_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("5.md");
+        fs::write(
+            &path,
+            "---\nid = \"5\"\ntitle = \"Fix \u{26a0}\\u{fe0f} warning\"\ncreated = \"2025-01-01T00:00:00Z\"\nupdated = \"2025-01-01T00:00:00Z\"\ntags = [\"a\\0b\", \"\\u{1f468}\"]\n---\n",
+        )
+        .unwrap();
+        let card = load_card(&path).unwrap();
+        assert_eq!(card.title, "Fix \u{26a0}\u{fe0f} warning");
+        assert_eq!(card.tags, vec!["a\0b".to_string(), "\u{1f468}".to_string()]);
+    }
+
+    #[test]
+    fn legacy_card_is_rewritten_as_valid_toml_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        let path = kando_dir.join("columns/backlog/1.md");
+        fs::write(
+            &path,
+            "---\nid = \"1\"\ntitle = \"Fix \u{26a0}\\u{fe0f} warning\"\ncreated = \"2025-01-01T00:00:00Z\"\nupdated = \"2025-01-01T00:00:00Z\"\n---\n",
+        )
+        .unwrap();
+        let board = load_board(&kando_dir).unwrap();
+        save_board(&kando_dir, &board).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("title = \"Fix \u{26a0}\u{fe0f} warning\""), "{content}");
+        let (fm, _) = parse_frontmatter(&content).unwrap();
+        assert!(toml::from_str::<Card>(&fm).is_ok());
+    }
+
+    #[test]
+    fn fix_legacy_escapes_skips_escaped_backslashes() {
+        assert_eq!(fix_legacy_escapes(r#"a = "x\u{fe0f}""#).unwrap(), r#"a = "x\uFE0F""#);
+        assert_eq!(fix_legacy_escapes(r#"a = "\u{1f468}""#).unwrap(), r#"a = "\U0001F468""#);
+        // `\\u{41}` is a literal backslash followed by `u{41}`.
+        assert_eq!(fix_legacy_escapes(r#"a = "\\u{41}\u{41}""#).unwrap(), r#"a = "\\u{41}\u0041""#);
+        assert_eq!(fix_legacy_escapes(r#"a = "\\u{41}""#), None);
+        // More than six hex digits is not an escape Debug ever wrote.
+        assert_eq!(fix_legacy_escapes(r#"a = "\u{1234567}""#), None);
+    }
+
+    #[test]
+    fn load_card_returns_original_error_when_retry_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("5.md");
+        fs::write(&path, "---\nid = \"5\"\ntitle = \"x\\u{fe0f}\" oops\n---\n").unwrap();
+        assert!(load_card(&path).is_err());
+    }
+
+    #[test]
+    fn load_template_reads_debug_escapes_written_by_older_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bug.md");
+        fs::write(&path, "---\npriority = \"high\"\ntags = [\"\u{26a0}\\u{fe0f}\"]\n---\n").unwrap();
+        let tmpl = load_template(&path).unwrap();
+        assert_eq!(tmpl.tags, vec!["\u{26a0}\u{fe0f}".to_string()]);
+    }
+
+    #[test]
+    fn card_file_with_bom_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        fs::write(
+            kando_dir.join("columns/backlog/1.md"),
+            "\u{feff}---\nid = \"1\"\ntitle = \"Bom\"\ncreated = \"2025-01-01T00:00:00Z\"\nupdated = \"2025-01-01T00:00:00Z\"\n---\n\nBody\n",
+        )
+        .unwrap();
+        let (board, skipped) = load_board_report(&kando_dir).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(board.columns[0].cards[0].title, "Bom");
+        assert_eq!(board.columns[0].cards[0].body, "Body");
+    }
+
+    #[test]
+    fn indented_first_body_line_survives_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        let mut board = load_board(&kando_dir).unwrap();
+        let mut card = Card::new("1".into(), "Code".into());
+        card.body = "    fn main() {}\n    // indented\n\nText".into();
+        board.columns[0].cards.push(card);
+        save_board(&kando_dir, &board).unwrap();
+
+        let path = kando_dir.join("columns/backlog/1.md");
+        let first = fs::read_to_string(&path).unwrap();
+        let reloaded = load_board(&kando_dir).unwrap();
+        assert_eq!(reloaded.columns[0].cards[0].body, "    fn main() {}\n    // indented\n\nText");
+
+        // Saving what was loaded must not change the file.
+        save_board(&kando_dir, &reloaded).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn parse_frontmatter_drops_leading_blank_lines_only() {
+        let (_, body) = parse_frontmatter("---\nid = \"1\"\n---\n\n  \n\n  indented\nnext  \n\n").unwrap();
+        assert_eq!(body, "  indented\nnext");
+    }
+
+    #[test]
+    fn load_board_report_lists_unparseable_and_duplicate_files() {
+        let (_dir, kando_dir) = board_with_one_card("Real");
+        fs::write(kando_dir.join("columns/backlog/broken.md"), "---\nid = \n---\n").unwrap();
+        write_card_file(&kando_dir, "done", "copy.md", "1", "Copy");
+
+        let (board, skipped) = load_board_report(&kando_dir).unwrap();
+        let all: Vec<&Card> = board.columns.iter().flat_map(|c| c.cards.iter()).collect();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].title, "Real");
+        assert_eq!(board.columns[0].cards.len(), 1);
+
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        let broken = skipped.iter().find(|s| s.path.ends_with("backlog/broken.md")).unwrap();
+        assert!(broken.reason.contains("invalid TOML"), "{}", broken.reason);
+        let dup = skipped.iter().find(|s| s.path.ends_with("done/copy.md")).unwrap();
+        assert_eq!(dup.reason, "duplicate id");
+    }
+
+    #[test]
+    fn duplicate_id_prefers_file_named_after_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        // "0-copy.md" sorts before "5.md" but is not named after the id.
+        write_card_file(&kando_dir, "backlog", "0-copy.md", "5", "Copy");
+        write_card_file(&kando_dir, "backlog", "5.md", "5", "Real");
+
+        let (board, skipped) = load_board_report(&kando_dir).unwrap();
+        assert_eq!(board.columns[0].cards.len(), 1);
+        assert_eq!(board.columns[0].cards[0].title, "Real");
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].path.ends_with("0-copy.md"));
+    }
+
+    #[test]
+    fn duplicate_id_with_no_named_file_keeps_first_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        write_card_file(&kando_dir, "backlog", "b.md", "x9", "Second");
+        write_card_file(&kando_dir, "backlog", "a.md", "x9", "First");
+
+        let (board, skipped) = load_board_report(&kando_dir).unwrap();
+        assert_eq!(board.columns[0].cards.len(), 1);
+        assert_eq!(board.columns[0].cards[0].title, "First");
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].path.ends_with("b.md"));
+    }
+
+    fn write_card_file_updated(kando_dir: &Path, col: &str, id: &str, title: &str, updated: &str) {
+        let content = format!(
+            "---\nid = \"{id}\"\ntitle = \"{title}\"\ncreated = \"2025-01-01T00:00:00Z\"\nupdated = \"{updated}\"\n---\n"
+        );
+        fs::write(kando_dir.join("columns").join(col).join(format!("{id}.md")), content).unwrap();
+    }
+
+    #[test]
+    fn duplicate_id_in_two_columns_keeps_the_newer_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        // What a move that was cut short leaves behind: the old file in the
+        // first column and the newer one in the second.
+        write_card_file_updated(&kando_dir, "backlog", "5", "Old place", "2025-01-01T00:00:00Z");
+        write_card_file_updated(&kando_dir, "in-progress", "5", "New place", "2025-02-01T00:00:00Z");
+
+        let (board, skipped) = load_board_report(&kando_dir).unwrap();
+        assert!(board.columns[0].cards.is_empty());
+        assert_eq!(board.columns[1].cards[0].title, "New place");
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].path.ends_with("backlog/5.md"));
+
+        // Saving finishes the move.
+        save_board(&kando_dir, &board).unwrap();
+        assert!(!kando_dir.join("columns/backlog/5.md").exists());
+        assert!(kando_dir.join("columns/in-progress/5.md").exists());
+    }
+
+    #[test]
+    fn save_board_keeps_a_copy_newer_than_the_card_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        write_card_file_updated(&kando_dir, "backlog", "5", "Mine", "2025-01-01T00:00:00Z");
+        let board = load_board(&kando_dir).unwrap();
+
+        // Another process moves the card and edits it after `board` was loaded.
+        fs::remove_file(kando_dir.join("columns/backlog/5.md")).unwrap();
+        write_card_file_updated(&kando_dir, "in-progress", "5", "Theirs", "2025-02-01T00:00:00Z");
+
+        save_board(&kando_dir, &board).unwrap();
+        let theirs = fs::read_to_string(kando_dir.join("columns/in-progress/5.md")).unwrap();
+        assert!(theirs.contains("Theirs"), "the newer copy must survive a stale save");
+    }
+
+    #[test]
+    fn save_board_leaves_files_it_does_not_own() {
+        let (_dir, kando_dir) = board_with_one_card("Mine");
+        let board = load_board(&kando_dir).unwrap();
+
+        let col = kando_dir.join("columns/backlog");
+        fs::write(col.join("broken.md"), "---\nnot toml at all\n---\n").unwrap();
+        fs::write(col.join("README.md"), "# Notes about this column\n").unwrap();
+        // A card another process added after `board` was loaded.
+        write_card_file(&kando_dir, "backlog", "42.md", "42", "Theirs");
+        // A file not named after its id, whose id is a card in another column.
+        let mut other = board.clone();
+        let id = other.next_card_id();
+        other.columns[1].cards.push(Card::new(id.clone(), "Elsewhere".into()));
+        write_card_file(&kando_dir, "backlog", "renamed.md", &id, "Renamed copy");
+
+        save_board(&kando_dir, &board).unwrap();
+        save_board(&kando_dir, &other).unwrap();
+
+        for name in ["broken.md", "README.md", "42.md", "renamed.md", "1.md"] {
+            assert!(col.join(name).exists(), "{name} was deleted");
+        }
+    }
+
+    #[test]
+    fn save_board_moved_card_leaves_exactly_one_file() {
+        let (_dir, kando_dir) = board_with_one_card("Move me");
+        let mut board = load_board(&kando_dir).unwrap();
+        board.move_card(0, 0, 1);
+        save_board(&kando_dir, &board).unwrap();
+
+        assert!(!kando_dir.join("columns/backlog/1.md").exists());
+        assert!(kando_dir.join("columns/in-progress/1.md").exists());
+        let count: usize = board
+            .columns
+            .iter()
+            .map(|c| sorted_md_files(&kando_dir.join("columns").join(&c.slug)).unwrap().len())
+            .sum();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn save_board_after_trash_card_leaves_no_file() {
+        let (_dir, kando_dir) = board_with_one_card("Bin me");
+        let mut board = load_board(&kando_dir).unwrap();
+        trash_card(&kando_dir, "backlog", "1", "Bin me").unwrap();
+        board.columns[0].cards.remove(0);
+        save_board(&kando_dir, &board).unwrap();
+        assert!(sorted_md_files(&kando_dir.join("columns/backlog")).unwrap().is_empty());
+        assert!(kando_dir.join("trash/1.md").exists());
+    }
+
+    #[test]
+    fn save_board_failure_keeps_moved_card_original_file() {
+        let (_dir, kando_dir) = board_with_one_card("Move me");
+        let mut board = load_board(&kando_dir).unwrap();
+        board.move_card(0, 0, 1);
+        // A later column directory that cannot be created.
+        let archive = kando_dir.join("columns/archive");
+        fs::remove_dir_all(&archive).unwrap();
+        fs::write(&archive, "not a directory").unwrap();
+        let config_before = fs::read_to_string(kando_dir.join("config.toml")).unwrap();
+
+        assert!(save_board(&kando_dir, &board).is_err());
+        assert!(kando_dir.join("columns/backlog/1.md").exists());
+        assert_eq!(fs::read_to_string(kando_dir.join("config.toml")).unwrap(), config_before);
+    }
+
+    #[test]
+    fn save_board_leaves_no_temp_files() {
+        let (_dir, kando_dir) = board_with_one_card("Card");
+        for dir in [kando_dir.clone(), kando_dir.join("columns/backlog")] {
+            let names: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn write_atomic_replaces_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.md");
+        fs::write(&path, "old").unwrap();
+        write_atomic(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_atomic_removes_temp_file_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // Renaming a file over a non-empty directory fails.
+        let target = dir.path().join("1.md");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("inner"), "x").unwrap();
+        assert!(write_atomic(&target, "new").is_err());
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["1.md".to_string()]);
+    }
+
+    #[test]
+    fn load_board_moves_next_card_id_past_existing_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        let mut board = load_board(&kando_dir).unwrap();
+        board.next_card_id = 3;
+        board.columns[0].cards.push(Card::new("7".into(), "Seven".into()));
+        save_board(&kando_dir, &board).unwrap();
+        assert!(fs::read_to_string(kando_dir.join("config.toml")).unwrap().contains("next_card_id = 3"));
+
+        assert_eq!(load_board(&kando_dir).unwrap().next_card_id, 8);
+    }
+
+    #[test]
+    fn load_board_moves_next_card_id_past_trashed_cards() {
+        let (_dir, kando_dir) = board_with_one_card("Card");
+        save_trash_meta(
+            &kando_dir,
+            &TrashMeta {
+                entries: vec![TrashEntry {
+                    id: "12".into(),
+                    deleted: "2025-01-01T00:00:00Z".into(),
+                    from_column: "backlog".into(),
+                    title: "Old".into(),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(load_board(&kando_dir).unwrap().next_card_id, 13);
+    }
+
+    #[test]
+    fn save_board_keeps_larger_next_card_id_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let kando_dir = dir.path().join(".kando");
+        let mut stale = load_board(&kando_dir).unwrap();
+        stale.next_card_id = 3;
+
+        let mut fresh = load_board(&kando_dir).unwrap();
+        fresh.next_card_id = 9;
+        save_board(&kando_dir, &fresh).unwrap();
+
+        save_board(&kando_dir, &stale).unwrap();
+        let content = fs::read_to_string(kando_dir.join("config.toml")).unwrap();
+        assert!(content.contains("next_card_id = 9"), "{content}");
+    }
+
+    fn corrupt_trash_meta(kando_dir: &Path) -> Vec<u8> {
+        fs::create_dir_all(kando_dir.join("trash")).unwrap();
+        let bytes = b"[[entries]\nid = \"3\" this is not toml\n".to_vec();
+        fs::write(trash_meta_path(kando_dir), &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn trash_card_with_corrupt_meta_errors_and_changes_nothing() {
+        let (_dir, kando_dir) = board_with_one_card("Keep me");
+        let bytes = corrupt_trash_meta(&kando_dir);
+
+        let err = trash_card(&kando_dir, "backlog", "1", "Keep me").unwrap_err();
+        assert!(matches!(err, StorageError::InvalidTrashMeta { .. }), "{err:?}");
+        assert_eq!(fs::read(trash_meta_path(&kando_dir)).unwrap(), bytes);
+        assert!(kando_dir.join("columns/backlog/1.md").exists());
+        assert!(!kando_dir.join("trash/1.md").exists());
+    }
+
+    #[test]
+    fn restore_and_purge_with_corrupt_meta_error() {
+        let (_dir, kando_dir) = board_with_one_card("Card");
+        trash_card(&kando_dir, "backlog", "1", "Card").unwrap();
+        let bytes = corrupt_trash_meta(&kando_dir);
+
+        assert!(matches!(
+            restore_card(&kando_dir, "1", "backlog"),
+            Err(StorageError::InvalidTrashMeta { .. })
+        ));
+        assert!(kando_dir.join("trash/1.md").exists());
+        assert!(matches!(purge_trash(&kando_dir, 1), Err(StorageError::InvalidTrashMeta { .. })));
+        assert_eq!(fs::read(trash_meta_path(&kando_dir)).unwrap(), bytes);
+        // The read-only listing still degrades to empty.
+        assert!(load_trash(&kando_dir).is_empty());
+    }
+
+    #[test]
+    fn restore_card_refuses_to_overwrite_existing_card() {
+        let (_dir, kando_dir) = board_with_one_card("Original");
+        trash_card(&kando_dir, "backlog", "1", "Original").unwrap();
+        write_card_file(&kando_dir, "backlog", "1.md", "1", "Newer card with the same id");
+        let before = fs::read_to_string(kando_dir.join("columns/backlog/1.md")).unwrap();
+
+        assert!(restore_card(&kando_dir, "1", "backlog").is_err());
+        assert_eq!(fs::read_to_string(kando_dir.join("columns/backlog/1.md")).unwrap(), before);
+        assert!(kando_dir.join("trash/1.md").exists());
+        assert_eq!(load_trash(&kando_dir).len(), 1);
+    }
+
+    #[test]
+    fn board_fingerprint_is_stable_for_an_unchanged_board() {
+        let (_dir, kando_dir) = board_with_one_card("Card");
+        assert_eq!(board_fingerprint(&kando_dir), board_fingerprint(&kando_dir));
+        let missing = kando_dir.join("nope");
+        assert_eq!(board_fingerprint(&missing), board_fingerprint(&missing));
+    }
+
+    #[test]
+    fn board_fingerprint_changes_on_add_remove_and_resize() {
+        let (_dir, kando_dir) = board_with_one_card("Card");
+        let start = board_fingerprint(&kando_dir);
+
+        write_card_file(&kando_dir, "done", "2.md", "2", "New");
+        let added = board_fingerprint(&kando_dir);
+        assert_ne!(added, start);
+
+        fs::remove_file(kando_dir.join("columns/done/2.md")).unwrap();
+        let removed = board_fingerprint(&kando_dir);
+        assert_ne!(removed, added);
+
+        let path = kando_dir.join("columns/backlog/1.md");
+        let mut content = fs::read_to_string(&path).unwrap();
+        content.push_str("more\n");
+        fs::write(&path, content).unwrap();
+        assert_ne!(board_fingerprint(&kando_dir), removed);
     }
 }
