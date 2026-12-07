@@ -2,7 +2,6 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
-use ratatui::DefaultTerminal;
 
 use fuzzy_matcher::skim::SkimMatcherV2;
 
@@ -1032,7 +1031,14 @@ fn background_tick(
 }
 
 /// Main TUI application loop.
-pub fn run(terminal: &mut DefaultTerminal, start_dir: &std::path::Path, nerd_font_flag: bool) -> color_eyre::Result<()> {
+pub fn run<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+    start_dir: &std::path::Path,
+    nerd_font_flag: bool,
+) -> color_eyre::Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
     // A git or ssh prompt under the UI cannot be answered and would hang it.
     sync::set_interactive(false);
 
