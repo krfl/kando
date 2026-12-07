@@ -1109,11 +1109,21 @@ mod tests {
         assert_eq!(mode & 0o777, 0o755);
     }
 
+    #[cfg(unix)]
     #[test]
     fn make_executable_nonexistent_file_returns_error() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nonexistent");
         assert!(make_executable(&path).is_err());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn make_executable_does_nothing_off_unix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nonexistent");
+        assert!(make_executable(&path).is_ok());
+        assert!(!path.exists());
     }
 
     // ── extract_frontmatter_value tests ──
