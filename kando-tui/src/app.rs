@@ -6,6 +6,7 @@ use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use fuzzy_matcher::skim::SkimMatcherV2;
 
 use kando_core::board::age::{run_auto_archive, run_auto_close};
+use kando_core::board::lock::{BoardLock, LockError};
 use kando_core::board::storage::{append_activity, board_fingerprint, load_board_report, load_local_config, load_trash, resolve_board, save_board, save_local_config, trash_card, restore_card, BoardContext, SkippedCard, TrashEntry};
 use kando_core::config::LocalConfig;
 use kando_core::board::sync::{self, SyncState};
@@ -344,6 +345,28 @@ pub struct AppState {
     pub skipped_cards: Vec<std::path::PathBuf>,
     /// The sync error last shown as a notification, so each one shows once.
     pub shown_sync_error: Option<String>,
+    /// Locks the board while an action changes it. `None` means there is
+    /// nothing to lock, as in most tests.
+    pub board_gate: Option<BoardGate>,
+}
+
+/// The board lock as the TUI uses it. It is taken for one action and let go
+/// when the action is done, so other kando commands get their turn while the
+/// TUI sits open.
+pub struct BoardGate {
+    ctx: BoardContext,
+    /// How long an action waits for another kando to finish with the board.
+    wait: Duration,
+    held: Option<BoardLock>,
+}
+
+/// The screen does not update while an action waits, so this is kept short.
+const BOARD_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+impl BoardGate {
+    pub fn new(ctx: &BoardContext, wait: Duration) -> Self {
+        Self { ctx: ctx.clone(), wait, held: None }
+    }
 }
 
 impl AppState {
@@ -378,7 +401,72 @@ impl AppState {
             disk_fingerprint: None,
             skipped_cards: Vec::new(),
             shown_sync_error: None,
+            board_gate: None,
         }
+    }
+
+    /// Lock the board for the action that is about to change it. Returns
+    /// false, with an error on screen, when the lock could not be taken.
+    fn take_board(&mut self) -> bool {
+        let wait = self.board_gate.as_ref().map_or(Duration::ZERO, |gate| gate.wait);
+        match self.lock_board(wait) {
+            Ok(()) => true,
+            Err(LockError::Busy) => {
+                self.notify_error("Another kando is using the board. Try again in a moment");
+                false
+            }
+            Err(LockError::Io(e)) => {
+                self.notify_error(format!("Could not lock the board: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Lock the board again after an editor has closed. The editor wrote its
+    /// file itself, so when this fails the message says the edit is safe.
+    fn take_board_after_editing(&mut self) -> bool {
+        let wait = self.board_gate.as_ref().map_or(Duration::ZERO, |gate| gate.wait);
+        let problem = match self.lock_board(wait) {
+            Ok(()) => return true,
+            Err(LockError::Busy) => "Another kando is using the board".to_string(),
+            Err(LockError::Io(e)) => format!("Could not lock the board ({e})"),
+        };
+        let edit = if self.sync_state.is_some() {
+            "Your edit is saved but not synced yet"
+        } else {
+            "Your edit is saved"
+        };
+        self.notify_error(format!("{problem}. {edit}"));
+        false
+    }
+
+    /// Lock the board if nobody else has it, without waiting and without a
+    /// word when that fails. For work that can just as well run a moment
+    /// later.
+    fn try_take_board(&mut self) -> bool {
+        self.lock_board(Duration::ZERO).is_ok()
+    }
+
+    fn lock_board(&mut self, wait: Duration) -> Result<(), LockError> {
+        if let Some(gate) = self.board_gate.as_mut() {
+            if gate.held.is_none() {
+                gate.held = Some(gate.ctx.lock(wait)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Let other kando commands at the board again.
+    fn release_board(&mut self) {
+        if let Some(gate) = self.board_gate.as_mut() {
+            gate.held = None;
+        }
+    }
+
+    /// True while this kando has the board to itself. Without a gate there
+    /// is no lock to hold and the answer is always yes.
+    fn holds_board(&self) -> bool {
+        self.board_gate.as_ref().is_none_or(|gate| gate.held.is_some())
     }
 
     /// Get a reference to the currently selected card.
@@ -718,6 +806,38 @@ fn record_fingerprint(state: &mut AppState, kando_dir: &std::path::Path) {
     }
 }
 
+/// Let go of the board in the middle of an action, for an editor or a piped
+/// command. What is on disk right now is this action's own work, so it is
+/// recorded first. Anything that changes after this is someone else's and
+/// will be noticed.
+fn release_board_for_a_while(state: &mut AppState, kando_dir: &std::path::Path) {
+    if state.holds_board() {
+        record_fingerprint(state, kando_dir);
+    }
+    state.release_board();
+}
+
+/// Whether `action` needs the board locked when it comes in `mode`.
+///
+/// Answering a prompt may save, but an answer that only searches or filters
+/// never does, and neither does picking a template for a new card. Locking
+/// for those would only make the screen wait for nothing while another kando
+/// has the board.
+fn locks_board(mode: &Mode, action: &Action) -> bool {
+    let answer_saves_nothing = matches!(
+        mode,
+        Mode::Filter { .. }
+            | Mode::Picker {
+                target: PickerTarget::TagFilter
+                    | PickerTarget::AssigneeFilter
+                    | PickerTarget::StalenessFilter
+                    | PickerTarget::TemplateSelect,
+                ..
+            }
+    );
+    action.may_change_board() && !(matches!(action, Action::InputConfirm) && answer_saves_nothing)
+}
+
 /// Show a sync error once. A repeat of the same error is skipped. Passing
 /// `None` forgets it, so the next error shows.
 fn note_sync_error(state: &mut AppState, error: Option<&str>) {
@@ -997,18 +1117,28 @@ fn background_tick(
             }
         }
 
-        if now.duration_since(timers.last_auto_close) >= AUTO_CLOSE_INTERVAL {
+        // Auto-close and the pull both change the board, so they need the
+        // lock. When another kando has it they stay due and run on a later
+        // tick instead of making the screen wait.
+        if now.duration_since(timers.last_auto_close) >= AUTO_CLOSE_INTERVAL && state.try_take_board() {
             // Auto-close saves the whole board, so start from what is on disk.
             if board_changed_on_disk(state, kando_dir) {
                 reload_board(board, state, kando_dir);
             }
-            if handle_auto_close(board, state, ctx)? {
+            let closed = handle_auto_close(board, state, ctx);
+            // Recorded while the board is still locked, so nothing but our
+            // own save can be in it.
+            if matches!(closed, Ok(true)) {
                 record_fingerprint(state, kando_dir);
             }
+            state.release_board();
+            closed?;
             timers.last_auto_close = now;
         }
 
-        if now.duration_since(timers.last_sync) >= SYNC_INTERVAL {
+        if now.duration_since(timers.last_sync) >= SYNC_INTERVAL
+            && (state.sync_state.is_none() || state.try_take_board())
+        {
             if let Some(sync_state) = state.sync_state.as_mut() {
                 let status = ctx.sync_pull(sync_state);
                 let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(sync_state));
@@ -1020,6 +1150,7 @@ fn background_tick(
                     note_sync_error(state, Some(&msg));
                 }
             }
+            state.release_board();
             timers.last_sync = now;
         }
     }
@@ -1035,6 +1166,7 @@ pub fn run<B: ratatui::backend::Backend>(
     terminal: &mut ratatui::Terminal<B>,
     start_dir: &std::path::Path,
     nerd_font_flag: bool,
+    startup_lock: Option<BoardLock>,
 ) -> color_eyre::Result<()>
 where
     B::Error: Send + Sync + 'static,
@@ -1044,6 +1176,7 @@ where
 
     let ctx = resolve_board(start_dir)?;
     let kando_dir = &ctx.kando_dir;
+
 
     // Initialize sync based on board mode. The ssh-agent hint that init leaves
     // in last_error is cleared by a successful pull, so keep it to show later.
@@ -1154,6 +1287,10 @@ where
         let _ = save_local_config(kando_dir, &local_cfg);
     }
 
+    // From here on the board is locked for one action at a time.
+    drop(startup_lock);
+    state.board_gate = Some(BoardGate::new(&ctx, BOARD_LOCK_WAIT));
+
     let mut timers = BackgroundTimers::new(Instant::now());
 
     loop {
@@ -1230,6 +1367,36 @@ fn process_action<B: ratatui::backend::Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
+    // Locked before the board is compared with the one on disk, so it cannot
+    // change again between that check and the save. An action that cannot
+    // get the lock is dropped, and whatever prompt was open stays open.
+    let locks = locks_board(&state.mode, &action);
+    if locks && !state.take_board() {
+        return Ok(());
+    }
+    let result = process_action_on_current_board(board, state, action, terminal, ctx);
+    // Record what is on disk, so our own save does not look like another
+    // process writing. Only after an action that held the lock, though. One
+    // that took no lock wrote nothing, and recording the board after it
+    // could hide a change someone else made in the meantime, which the next
+    // save would then overwrite.
+    if locks && state.holds_board() {
+        record_fingerprint(state, &ctx.kando_dir);
+    }
+    state.release_board();
+    result
+}
+
+fn process_action_on_current_board<B: ratatui::backend::Backend>(
+    board: &mut Board,
+    state: &mut AppState,
+    action: Action,
+    terminal: &mut ratatui::Terminal<B>,
+    ctx: &BoardContext,
+) -> color_eyre::Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
     let kando_dir = &ctx.kando_dir;
     if !matches!(action, Action::None) && board_changed_on_disk(state, kando_dir) {
         let was_normal = matches!(state.mode, Mode::Normal);
@@ -1246,10 +1413,7 @@ where
         }
     }
 
-    let result = dispatch_action(board, state, action, terminal, ctx);
-    // Our own saves must not look like another process writing.
-    record_fingerprint(state, kando_dir);
-    result
+    dispatch_action(board, state, action, terminal, ctx)
 }
 
 fn dispatch_action<B: ratatui::backend::Backend>(
@@ -1560,12 +1724,21 @@ where
         }
     }
 
-    // Launch $EDITOR for template if deferred from a picker/input handler
+    // Launch $EDITOR for template if deferred from a picker/input handler.
+    // The board is not locked while the editor is open.
     if let Some(slug) = state.pending_editor_template.take() {
+        release_board_for_a_while(state, kando_dir);
         launch_editor_for_template(board, state, terminal, kando_dir, &slug)?;
-        // Sync template changes made in the editor
-        if let Some(ref mut sync_state) = state.sync_state {
-            ctx.sync_push(sync_state, &format!("Edit template \"{slug}\""));
+        // Sync template changes made in the editor. If the board is busy the
+        // file is saved all the same and goes out with the next sync.
+        if state.take_board_after_editing() {
+            // The editor may have been open for a while.
+            if board_changed_on_disk(state, kando_dir) {
+                reload_board(board, state, kando_dir);
+            }
+            if let Some(ref mut sync_state) = state.sync_state {
+                ctx.sync_push(sync_state, &format!("Edit template \"{slug}\""));
+            }
         }
     }
 
@@ -1792,6 +1965,9 @@ fn handle_repeat_last(
                 .join(format!("{card_id}.md"));
             let contents = std::fs::read_to_string(&card_path).unwrap_or_default();
 
+            // Nothing is saved after this, and the command may well run
+            // kando itself, so it gets the board unlocked.
+            release_board_for_a_while(state, kando_dir);
             let mut child = match std::process::Command::new("sh")
                 .arg("-c")
                 .arg(&cmd)
@@ -2314,6 +2490,10 @@ where
                     return Ok(None);
                 }
 
+                // The editor can stay open for a long time, and the board is
+                // not locked while it does.
+                release_board_for_a_while(state, kando_dir);
+
                 crossterm::terminal::disable_raw_mode()?;
                 crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
 
@@ -2333,10 +2513,17 @@ where
 
                 terminal.clear()?;
 
+                // The editor wrote the card file itself, so the edit is on
+                // disk either way. Without the lock the board is reloaded to
+                // show it, but the touch, the save and the log entry below
+                // are skipped. On a synced board the edit itself goes out
+                // with the next sync.
+                let locked = state.take_board_after_editing();
+
                 // Always reload, since the user may have saved before the editor exited.
                 // If the reload fails, saving the old board would overwrite the edit.
                 let reload = reload_board(board, state, kando_dir);
-                if reload != Reload::Failed {
+                if locked && reload != Reload::Failed {
                     if let Some((col_idx, card_idx)) = board.find_card(&card_id) {
                         let card_title = board.columns[col_idx].cards[card_idx].title.clone();
                         let col_name = board.columns[col_idx].name.clone();
@@ -2354,7 +2541,7 @@ where
                     // A reload error or a warning that the edited card no
                     // longer parses matters more than the success message.
                     Ok(status) if status.success() => {
-                        if reload == Reload::Done {
+                        if locked && reload == Reload::Done {
                             state.notify("Card updated");
                         }
                     }
@@ -3405,6 +3592,9 @@ fn handle_input_confirm(
                         .join(format!("{card_id}.md"));
                     let contents = std::fs::read_to_string(&card_path).unwrap_or_default();
 
+                    // Nothing is saved after this, and the command may well
+                    // run kando itself, so it gets the board unlocked.
+                    release_board_for_a_while(state, kando_dir);
                     let mut child = match std::process::Command::new("sh")
                         .arg("-c")
                         .arg(&cmd)
@@ -9427,5 +9617,465 @@ mod tests {
         assert!(state.notification.is_none());
         note_sync_error(&mut state, Some("network down"));
         assert_eq!(state.notification.as_deref(), Some("network down"));
+    }
+
+    // ── The board lock ──
+
+    const SHORT_WAIT: Duration = Duration::from_millis(60);
+
+    /// `watched_board` with the lock in use, as in the running app.
+    fn locking_board() -> (tempfile::TempDir, BoardContext, Board, AppState) {
+        let (dir, kando_dir, board, mut state) = watched_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        state.board_gate = Some(BoardGate::new(&ctx, SHORT_WAIT));
+        (dir, ctx, board, state)
+    }
+
+    /// Every file under `dir` with its contents, the lock file aside.
+    fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(next) = todo.pop() {
+            for entry in std::fs::read_dir(&next).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                } else if path.file_name().is_some_and(|n| n != ".lock") {
+                    let contents = std::fs::read(&path).unwrap();
+                    found.push((path, contents));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// A mode of every kind, each set up the way the app would have it.
+    fn one_mode_of_each_kind() -> Vec<Mode> {
+        let prompt = |on_confirm| Mode::Input {
+            prompt: "prompt",
+            buf: TextBuffer::new("some text".into()),
+            on_confirm,
+            completion: None,
+        };
+        let picker = |target| Mode::Picker {
+            title: "pick",
+            items: vec![("urgent".into(), false), ("high".into(), false)],
+            selected: 0,
+            target,
+        };
+        vec![
+            Mode::Normal,
+            Mode::Goto,
+            Mode::GotoColumn,
+            Mode::Space,
+            Mode::Column,
+            Mode::ColMove,
+            Mode::FilterMenu,
+            Mode::Template,
+            prompt(InputTarget::NewCardTitle),
+            prompt(InputTarget::EditTags),
+            prompt(InputTarget::PipeCommand),
+            Mode::Confirm { prompt: "Delete card?", on_confirm: ConfirmTarget::DeleteCard("1".into()) },
+            Mode::Filter { buf: TextBuffer::new("a".into()) },
+            picker(PickerTarget::Priority),
+            picker(PickerTarget::TagFilter),
+            Mode::CardDetail { scroll: 0 },
+            Mode::Metrics { scroll: 0 },
+            Mode::Help { scroll: 0, page: HelpPage::Keybindings },
+        ]
+    }
+
+    /// Every key the app listens to, plain and with Shift, Ctrl or Alt.
+    fn every_key() -> Vec<KeyEvent> {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut codes: Vec<KeyCode> = (' '..='~').map(KeyCode::Char).collect();
+        codes.extend([
+            KeyCode::Enter, KeyCode::Esc, KeyCode::Tab, KeyCode::BackTab, KeyCode::Backspace,
+            KeyCode::Delete, KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down,
+            KeyCode::Home, KeyCode::End, KeyCode::PageUp, KeyCode::PageDown,
+        ]);
+        let mut keys = Vec::new();
+        for code in codes {
+            for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                keys.push(KeyEvent::new(code, modifiers));
+            }
+        }
+        keys
+    }
+
+    /// The lock only covers actions that say they may change the board. This
+    /// presses every key in every mode and checks that the rest leave every
+    /// file as it was. It does so twice: once from a fresh start and once
+    /// from a spot where more actions have something to do, with a blocked
+    /// card selected in the second column, a move to repeat and a delete to
+    /// undo.
+    #[test]
+    fn an_action_that_takes_no_lock_writes_nothing() {
+        let (dir, kando_dir) = setup_kando_dir();
+        let mut seed = load_board(&kando_dir).unwrap();
+        for (id, title) in [("1", "a"), ("2", "b"), ("3", "c")] {
+            let mut card = Card::new(id.into(), title.into());
+            card.tags = vec!["bug".into()];
+            card.assignees = vec!["alice".into()];
+            seed.columns[0].cards.push(card);
+        }
+        let mut blocked = Card::new("4".into(), "d".into());
+        blocked.blocked = Some("waiting for someone".into());
+        seed.columns[1].cards.push(blocked);
+        seed.columns[0].cards.push(Card::new("5".into(), "e".into()));
+        save_board(&kando_dir, &seed).unwrap();
+        let deleted = trash_card(&kando_dir, "backlog", "5", "e").unwrap();
+        kando_core::board::storage::save_template(
+            &kando_dir,
+            "bug",
+            &kando_core::board::Template {
+                priority: kando_core::board::Priority::High,
+                tags: vec![],
+                assignees: vec![],
+                blocked: None,
+                due_offset_days: None,
+                body: String::new(),
+            },
+        )
+        .unwrap();
+        let ctx = local_ctx(&dir, &kando_dir);
+        let before = files_under(&kando_dir);
+        let mut terminal = test_terminal();
+
+        let mut tried = std::collections::HashSet::new();
+        for busy in [false, true] {
+            for mode_index in 0..one_mode_of_each_kind().len() {
+                for key in every_key() {
+                    let mode = one_mode_of_each_kind().swap_remove(mode_index);
+                    let action = map_key(key, &mode);
+                    // Once per kind of action in each mode is enough.
+                    if locks_board(&mode, &action) || !tried.insert((busy, mode_index, std::mem::discriminant(&action))) {
+                        continue;
+                    }
+                    let described = format!("{action:?} in {mode:?}, busy spot: {busy}");
+                    let mut state = AppState::new();
+                    let mut board = load_initial_board(&mut state, &kando_dir).unwrap();
+                    state.mode = mode;
+                    if busy {
+                        state.focused_column = 1;
+                        state.selected_card = 0;
+                        state.last_repeatable = Some(RepeatableAction::MoveCard { forward: true });
+                        state.last_delete = Some(deleted.clone());
+                        state.deleted_this_session = true;
+                    }
+                    process_action(&mut board, &mut state, action, &mut terminal, &ctx).unwrap();
+                    assert!(files_under(&kando_dir) == before, "{described} changed the board on disk");
+                }
+            }
+        }
+        // Check that the loop above tried a fair number of actions.
+        let kinds: std::collections::HashSet<_> = tried.iter().map(|(_, _, kind)| kind).collect();
+        assert!(kinds.len() > 50, "only {} kinds of action were tried", kinds.len());
+    }
+
+    #[test]
+    fn a_change_is_dropped_while_another_kando_has_the_board() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        let before = files_under(&ctx.kando_dir);
+
+        let other = ctx.lock(SHORT_WAIT).unwrap();
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+        assert!(state.notification.as_deref().unwrap().contains("Another kando is using the board"));
+        assert_eq!(board.columns[0].cards.len(), 2, "the card moved in memory");
+        assert!(files_under(&ctx.kando_dir) == before, "the board was written without the lock");
+
+        drop(other);
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        assert_eq!(state.notification.as_deref(), Some("Card moved"));
+        assert_eq!(load_board(&ctx.kando_dir).unwrap().columns[1].cards.len(), 1);
+    }
+
+    #[test]
+    fn the_lock_is_free_again_after_every_action() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        drop(ctx.lock(Duration::ZERO).expect("still locked after a change"));
+
+        // An action that is cancelled because the board changed under a prompt.
+        state.mode = Mode::Confirm {
+            prompt: "Delete card?",
+            on_confirm: ConfirmTarget::DeleteCard("2".into()),
+        };
+        edit_elsewhere(&ctx.kando_dir, |b| b.columns[0].cards.push(Card::new("9".into(), "new".into())));
+        process_action(&mut board, &mut state, Action::Confirm, &mut terminal, &ctx).unwrap();
+        assert_eq!(state.notification.as_deref(), Some("Board changed on disk; action cancelled"));
+        drop(ctx.lock(Duration::ZERO).expect("still locked after a cancelled action"));
+    }
+
+    #[test]
+    fn moving_around_does_not_wait_for_the_lock() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        let _other = ctx.lock(SHORT_WAIT).unwrap();
+
+        let selected = state.selected_card;
+        process_action(&mut board, &mut state, Action::SelectNextCard, &mut terminal, &ctx).unwrap();
+        assert_ne!(state.selected_card, selected);
+        assert!(state.notification.is_none(), "{:?}", state.notification);
+    }
+
+    #[test]
+    fn a_prompt_stays_open_when_its_answer_cannot_get_the_lock() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        state.mode = Mode::Input {
+            prompt: "New card",
+            buf: TextBuffer::new("Typed with care".into()),
+            on_confirm: InputTarget::NewCardTitle,
+            completion: None,
+        };
+
+        let other = ctx.lock(SHORT_WAIT).unwrap();
+        process_action(&mut board, &mut state, Action::InputConfirm, &mut terminal, &ctx).unwrap();
+        match &state.mode {
+            Mode::Input { buf, .. } => assert_eq!(buf.input, "Typed with care"),
+            _ => panic!("the prompt was closed"),
+        }
+        assert_eq!(load_board(&ctx.kando_dir).unwrap().columns[0].cards.len(), 2);
+
+        drop(other);
+        process_action(&mut board, &mut state, Action::InputConfirm, &mut terminal, &ctx).unwrap();
+        assert!(matches!(state.mode, Mode::Normal));
+        assert_eq!(load_board(&ctx.kando_dir).unwrap().columns[0].cards.len(), 3);
+    }
+
+    #[test]
+    fn a_new_card_never_reuses_an_id_handed_out_elsewhere() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        // Another kando adds card 3 after this one loaded the board.
+        edit_elsewhere(&ctx.kando_dir, |b| {
+            let id = b.next_card_id();
+            b.columns[1].cards.push(Card::new(id, "From elsewhere".into()));
+        });
+
+        process_action(&mut board, &mut state, Action::NewCard, &mut terminal, &ctx).unwrap();
+        for c in "Mine".chars() {
+            process_action(&mut board, &mut state, Action::InputChar(c), &mut terminal, &ctx).unwrap();
+        }
+        process_action(&mut board, &mut state, Action::InputConfirm, &mut terminal, &ctx).unwrap();
+
+        let on_disk = load_board(&ctx.kando_dir).unwrap();
+        let titles: Vec<(String, String)> = on_disk
+            .columns
+            .iter()
+            .flat_map(|c| c.cards.iter().map(|card| (card.id.clone(), card.title.clone())))
+            .collect();
+        assert!(titles.contains(&("3".into(), "From elsewhere".into())), "{titles:?}");
+        assert!(titles.contains(&("4".into(), "Mine".into())), "{titles:?}");
+    }
+
+    #[test]
+    fn background_work_stays_due_while_another_kando_has_the_board() {
+        let (dir, kando_dir, mut board, mut state) = stale_card_board();
+        let ctx = local_ctx(&dir, &kando_dir);
+        state.board_gate = Some(BoardGate::new(&ctx, SHORT_WAIT));
+        let start = Instant::now();
+        let mut timers = BackgroundTimers::new(start);
+        let later = start + AUTO_CLOSE_INTERVAL + Duration::from_secs(1);
+
+        let other = ctx.lock(SHORT_WAIT).unwrap();
+        let before = files_under(&kando_dir);
+        background_tick(&mut board, &mut state, &ctx, &mut timers, later).unwrap();
+        assert!(files_under(&kando_dir) == before, "auto-close wrote without the lock");
+        assert_eq!(timers.last_auto_close, start, "timer should stay due");
+        assert!(state.notification.is_none(), "{:?}", state.notification);
+
+        drop(other);
+        background_tick(&mut board, &mut state, &ctx, &mut timers, later).unwrap();
+        assert!(board.columns[0].cards.is_empty());
+        assert_eq!(timers.last_auto_close, later);
+        drop(ctx.lock(Duration::ZERO).expect("still locked after the background work"));
+    }
+
+    /// A key that is bound to nothing used to mark the board on disk as seen
+    /// without loading it. The next save then put the old cards back.
+    #[test]
+    fn a_key_that_does_nothing_does_not_hide_a_change_made_elsewhere() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        edit_elsewhere(&ctx.kando_dir, |other| {
+            let (c, i) = other.find_card("1").unwrap();
+            other.columns[c].cards[i].title = "a, edited somewhere else".into();
+        });
+
+        process_action(&mut board, &mut state, Action::None, &mut terminal, &ctx).unwrap();
+        assert!(board_changed_on_disk(&state, &ctx.kando_dir), "the change was marked as seen");
+
+        // Card 2 is moved. Card 1 must keep its new title.
+        state.selected_card = board.columns[0].cards.iter().position(|c| c.id == "2").unwrap();
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        let on_disk = load_board(&ctx.kando_dir).unwrap();
+        let (c, i) = on_disk.find_card("1").unwrap();
+        assert_eq!(on_disk.columns[c].cards[i].title, "a, edited somewhere else");
+        let (c, _) = on_disk.find_card("2").unwrap();
+        assert_eq!(on_disk.columns[c].slug, "in-progress");
+    }
+
+    #[test]
+    fn a_change_made_by_a_piped_command_is_noticed() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        let new_card = ctx.kando_dir.join("columns").join("backlog").join("50.md");
+        let write_a_card = format!(
+            "printf -- '---\\nid = \"50\"\\ntitle = \"From the pipe\"\\ncreated = \"2025-06-01T10:00:00Z\"\\nupdated = \"2025-06-01T10:00:00Z\"\\n---\\n' > '{}'",
+            new_card.display()
+        );
+        state.mode = Mode::Input {
+            prompt: "Pipe to command",
+            buf: TextBuffer::new(write_a_card),
+            on_confirm: InputTarget::PipeCommand,
+            completion: None,
+        };
+
+        process_action(&mut board, &mut state, Action::InputConfirm, &mut terminal, &ctx).unwrap();
+        assert!(new_card.exists(), "the piped command did not run: {:?}", state.notification);
+        assert!(board_changed_on_disk(&state, &ctx.kando_dir), "the pipe's change was marked as seen");
+
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        assert!(board.find_card("50").is_some());
+        assert!(new_card.exists());
+    }
+
+    #[test]
+    fn the_app_saves_its_own_changes_without_reloading_after_them() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        process_action(&mut board, &mut state, Action::MoveCardNextColumn, &mut terminal, &ctx).unwrap();
+        assert!(!board_changed_on_disk(&state, &ctx.kando_dir));
+    }
+
+    #[test]
+    fn a_search_or_a_filter_is_answered_without_the_lock() {
+        let (_dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        let _other = ctx.lock(SHORT_WAIT).unwrap();
+
+        state.mode = Mode::Filter { buf: TextBuffer::new("b".into()) };
+        process_action(&mut board, &mut state, Action::InputConfirm, &mut terminal, &ctx).unwrap();
+        assert!(matches!(state.mode, Mode::Normal), "the search stayed open");
+        assert_eq!(state.active_filter.as_deref(), Some("b"));
+        assert_ne!(state.notification_level, NotificationLevel::Error, "{:?}", state.notification);
+
+        // Picking a priority does save, and has to wait.
+        state.mode = Mode::Picker {
+            title: "priority",
+            items: vec![("urgent".into(), false)],
+            selected: 0,
+            target: PickerTarget::Priority,
+        };
+        process_action(&mut board, &mut state, Action::InputConfirm, &mut terminal, &ctx).unwrap();
+        assert!(matches!(state.mode, Mode::Picker { .. }), "the picker was closed");
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+    }
+
+    #[test]
+    fn a_busy_board_after_editing_says_the_edit_is_saved() {
+        let (_dir, ctx, _board, mut state) = locking_board();
+        let other = ctx.lock(SHORT_WAIT).unwrap();
+        assert!(!state.take_board_after_editing());
+        assert_eq!(state.notification_level, NotificationLevel::Error);
+        assert_eq!(
+            state.notification.as_deref(),
+            Some("Another kando is using the board. Your edit is saved")
+        );
+
+        drop(other);
+        state.notification = None;
+        assert!(state.take_board_after_editing());
+        assert!(state.notification.is_none());
+        assert!(matches!(ctx.lock(Duration::ZERO), Err(LockError::Busy)), "the board should be locked now");
+    }
+
+    /// Run `action` on a state that `prepare` set up to pipe the selected card
+    /// to a command. The command says that it has started and then waits for
+    /// a file that only shows up once someone else got the lock. If the
+    /// board were still locked nobody could get it, and the command would
+    /// give up and fail.
+    fn pipe_gives_the_board_to_others(action: Action, prepare: impl FnOnce(&mut AppState, String)) {
+        let (dir, ctx, mut board, mut state) = locking_board();
+        let mut terminal = test_terminal();
+        let started = dir.path().join("pipe-started");
+        let marker = dir.path().join("got-the-lock");
+        let wait_for_marker = format!(
+            "touch '{s}'; i=0; while [ ! -f '{m}' ] && [ $i -lt 300 ]; do sleep 0.01; i=$((i+1)); done; [ -f '{m}' ] && echo unlocked",
+            s = started.display(),
+            m = marker.display()
+        );
+        prepare(&mut state, wait_for_marker);
+
+        let other_ctx = ctx.clone();
+        let other = std::thread::spawn(move || {
+            // Wait until the command runs before trying the lock. Any sooner
+            // and this thread could get it before the action does.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !started.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let lock = other_ctx.lock(Duration::from_secs(2));
+            if lock.is_ok() {
+                std::fs::write(&marker, "").unwrap();
+            }
+            lock.is_ok()
+        });
+        process_action(&mut board, &mut state, action, &mut terminal, &ctx).unwrap();
+        assert!(other.join().unwrap(), "nobody else could lock the board during the pipe");
+        assert_eq!(state.notification.as_deref(), Some("unlocked"));
+    }
+
+    #[test]
+    fn a_piped_command_runs_with_the_board_unlocked() {
+        pipe_gives_the_board_to_others(Action::InputConfirm, |state, command| {
+            state.mode = Mode::Input {
+                prompt: "Pipe to command",
+                buf: TextBuffer::new(command),
+                on_confirm: InputTarget::PipeCommand,
+                completion: None,
+            };
+        });
+    }
+
+    #[test]
+    fn a_repeated_pipe_runs_with_the_board_unlocked_too() {
+        pipe_gives_the_board_to_others(Action::RepeatLast, |state, command| {
+            state.last_repeatable = Some(RepeatableAction::PipeCommand(command));
+        });
+    }
+
+    #[test]
+    fn the_background_pull_stays_due_while_another_kando_has_the_board() {
+        let (dir, ctx, mut board, mut state) = locking_board();
+        // A shadow clone that is not there. The pull fails at once, which is
+        // enough to see whether it was tried.
+        state.sync_state = Some(SyncState {
+            shadow_path: dir.path().join("no-shadow"),
+            branch: "kando".into(),
+            online: true,
+            last_error: None,
+        });
+        let start = Instant::now();
+        let mut timers = BackgroundTimers::new(start);
+        let later = start + SYNC_INTERVAL + Duration::from_secs(1);
+
+        let other = ctx.lock(SHORT_WAIT).unwrap();
+        background_tick(&mut board, &mut state, &ctx, &mut timers, later).unwrap();
+        assert_eq!(timers.last_sync, start, "the pull ran without the lock");
+        assert!(state.sync_state.as_ref().unwrap().online, "the pull ran without the lock");
+
+        drop(other);
+        background_tick(&mut board, &mut state, &ctx, &mut timers, later).unwrap();
+        assert_eq!(timers.last_sync, later);
+        assert!(!state.sync_state.as_ref().unwrap().online, "the pull did not run");
+        drop(ctx.lock(Duration::ZERO).expect("still locked after the pull"));
     }
 }

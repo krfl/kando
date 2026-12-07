@@ -27,6 +27,21 @@ pub struct BoardContext {
 }
 
 impl BoardContext {
+    /// The context for the git-synced board of the repository that
+    /// `project_root` is in. Works before the shadow clone has been set up.
+    pub fn for_git_sync(project_root: &Path, branch: &str) -> Result<Self, crate::board::sync::SyncError> {
+        use crate::board::sync;
+
+        let git_root = sync::find_git_root(project_root).ok_or(sync::SyncError::NotGitRepo)?;
+        let remote_url = sync::get_remote_url(&git_root)?;
+        let shadow_root = sync::shadow_dir_for(&remote_url);
+        Ok(Self {
+            kando_dir: shadow_root.join(".kando"),
+            project_root: project_root.to_path_buf(),
+            mode: BoardMode::GitSync { shadow_root, branch: branch.to_string() },
+        })
+    }
+
     pub fn is_git_sync(&self) -> bool {
         matches!(self.mode, BoardMode::GitSync { .. })
     }
@@ -315,7 +330,11 @@ pub fn init_board_at(kando_dir: &Path, name: &str, sync_branch: Option<&str>) ->
 
 /// Initialize a new .kando directory with default config and columns.
 pub fn init_board(root: &Path, name: &str, sync_branch: Option<&str>) -> Result<PathBuf, StorageError> {
-    init_board_at(&root.join(".kando"), name, sync_branch)
+    let kando_dir = init_board_at(&root.join(".kando"), name, sync_branch)?;
+    // The lock file of a local board lives in `.kando/`. Listing it now means
+    // the ignore file does not change the first time the board is locked.
+    let _ = ensure_gitignore_entry(&kando_dir, crate::board::lock::LOCK_FILE); // best-effort
+    Ok(kando_dir)
 }
 
 /// Load the full board from a .kando directory.
@@ -1209,16 +1228,16 @@ pub fn load_local_config(kando_dir: &Path) -> Result<crate::config::LocalConfig,
 pub fn save_local_config(kando_dir: &Path, config: &crate::config::LocalConfig) -> Result<(), StorageError> {
     let content = toml::to_string_pretty(config)?;
     write_atomic(&kando_dir.join("local.toml"), &content)?;
-    let _ = ensure_local_gitignore(kando_dir); // best-effort
+    let _ = ensure_gitignore_entry(kando_dir, "local.toml"); // best-effort
     Ok(())
 }
 
-/// Ensure `.kando/.gitignore` contains a `local.toml` entry.
+/// Add `entry` to `.kando/.gitignore` on a line of its own, unless it is
+/// already there.
 /// Opens the file once with read+write access to avoid a TOCTOU window.
-fn ensure_local_gitignore(kando_dir: &Path) -> Result<(), StorageError> {
+pub(crate) fn ensure_gitignore_entry(kando_dir: &Path, entry: &str) -> Result<(), StorageError> {
     use std::io::{Read, Seek, Write};
     let path = kando_dir.join(".gitignore");
-    let entry = "local.toml";
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

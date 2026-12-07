@@ -51,6 +51,9 @@ pub enum SyncError {
     GitFailed(String),
     #[error("invalid sync branch name {branch:?}: {reason}")]
     InvalidBranch { branch: String, reason: String },
+    /// The shadow clone could not be locked for a sync.
+    #[error("{0}")]
+    ShadowInUse(String),
 }
 
 const CONFLICT_MESSAGE: &str = "Local and remote changes to the board conflict. Nothing was merged.";
@@ -74,8 +77,8 @@ const SYNCED_MARKER: &str = "kando-synced";
 const ACTIVITY_LOG_ATTRIBUTE: &str = ".kando/activity.log merge=union";
 
 /// Names under `.kando/` that stay on this machine even when no ignore file
-/// says so, because they hold per-user preferences.
-const ALWAYS_LOCAL: [&str; 1] = ["local.toml"];
+/// says so: the per-user preferences and the lock file.
+const ALWAYS_LOCAL: [&str; 2] = ["local.toml", crate::board::lock::LOCK_FILE];
 
 /// Variables that would point git at some other repository. A git hook runs
 /// with these set, so kando started from one would otherwise operate on the
@@ -297,7 +300,35 @@ pub fn init_shadow(kando_dir: &Path, branch: &str) -> Result<SyncState, SyncErro
 
     let git_root = find_git_root(repo_root).ok_or(SyncError::NotGitRepo)?;
     let remote_url = get_remote_url(&git_root)?;
+    let _shadow = crate::board::lock::lock_shadow(&shadow_dir_for(&remote_url), SHADOW_LOCK_WAIT)
+        .map_err(|e| SyncError::ShadowInUse(shadow_in_use(&e)))?;
     open_shadow(&remote_url, branch)
+}
+
+/// How long the sync of a local board waits for another kando that is busy
+/// in the same shadow clone.
+const SHADOW_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn shadow_in_use(error: &crate::board::lock::LockError) -> String {
+    match error {
+        crate::board::lock::LockError::Busy => {
+            "another kando is using the shadow clone this board syncs through".to_string()
+        }
+        other => format!("the shadow clone could not be locked for this sync ({other})"),
+    }
+}
+
+/// Lock the shadow clone for a local board. The board's own lock does not
+/// cover it: another checkout of the same repository has a board and a lock
+/// of its own and syncs through the same clone. On failure `state` says why.
+fn lock_shared_shadow(state: &mut SyncState) -> Option<crate::board::lock::BoardLock> {
+    match crate::board::lock::lock_shadow(&state.shadow_path, SHADOW_LOCK_WAIT) {
+        Ok(lock) => Some(lock),
+        Err(e) => {
+            record_failure(state, shadow_in_use(&e));
+            None
+        }
+    }
 }
 
 /// Initialize a shadow clone for a git-synced board (no local `.kando/` dir needed).
@@ -671,6 +702,9 @@ fn push_if_ahead(state: &mut SyncState) -> PushOutcome {
 /// on a new machine. See `SYNCED_MARKER` for what counts as synced. Nothing
 /// is copied back when the pull fails.
 pub fn pull(state: &mut SyncState, kando_dir: &Path) -> SyncStatus {
+    let Some(_shadow) = lock_shared_shadow(state) else {
+        return SyncStatus::Offline;
+    };
     if has_synced(&state.shadow_path, kando_dir)
         && mirror_and_commit(state, kando_dir, LOCAL_CHANGES_MESSAGE).is_err()
     {
@@ -696,6 +730,9 @@ pub fn pull(state: &mut SyncState, kando_dir: &Path) -> SyncStatus {
 
 /// Copy .kando/ from working dir to shadow, commit, and push.
 pub fn commit_and_push(state: &mut SyncState, kando_dir: &Path, message: &str) -> PushOutcome {
+    let Some(_shadow) = lock_shared_shadow(state) else {
+        return PushOutcome::Failed;
+    };
     if mirror_and_commit(state, kando_dir, message).is_err() {
         return PushOutcome::Failed;
     }
@@ -824,9 +861,11 @@ pub fn copy_dir_contents_pub(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Recursively copy directory contents from src to dst.
 ///
 /// Skips symlinks and removes files/dirs in dst that don't exist in src,
-/// so that deletions are propagated correctly.
+/// so that deletions are propagated correctly. The board's lock file is left
+/// out. It means nothing anywhere else, and Windows refuses to read it while
+/// the lock is held.
 fn copy_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
-    copy_dir_filtered(src, dst, "", &|_| false)
+    copy_dir_filtered(src, dst, "", &|rel| rel == crate::board::lock::LOCK_FILE)
 }
 
 /// `copy_dir_contents`, except that entries whose path relative to the top

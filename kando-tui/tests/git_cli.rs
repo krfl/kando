@@ -108,10 +108,11 @@ impl Sandbox {
         (remote, work)
     }
 
-    /// The single shadow clone kando made under the sandbox cache.
+    /// The single shadow clone kando made under the sandbox cache. Its lock
+    /// file sits next to it and is not counted.
     fn shadow(&self) -> PathBuf {
         let found: Vec<PathBuf> = std::fs::read_dir(self.cache())
-            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .map(|entries| entries.map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect())
             .unwrap_or_default();
         assert_eq!(found.len(), 1, "expected one shadow, found {found:?}");
         found.into_iter().next().unwrap()
@@ -308,4 +309,302 @@ fn an_empty_kando_cache_dir_counts_as_not_set() {
     assert_ok(&sandbox.kando(&board, &["init"]), "init");
 
     assert_ok(&sandbox.kando_with_cache_dir(&board, "", &["list"]), "list");
+}
+
+// ── Several commands at once ──
+
+/// The card files on the remote's kando branch.
+fn cards_on_remote(sb: &Sandbox, remote: &Path) -> Vec<String> {
+    sb.git(remote, &["ls-tree", "-r", "--name-only", "kando"])
+        .lines()
+        .filter(|l| l.starts_with(".kando/columns/") && l.ends_with(".md"))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn commands_run_at_once_on_a_synced_board_all_reach_the_remote() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+
+    let running: Vec<_> = (1..=6)
+        .map(|i| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_kando"));
+            cmd.args(["add", &format!("card {i}")])
+                .current_dir(&work)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            sb.isolate(&mut cmd);
+            cmd.spawn().unwrap()
+        })
+        .collect();
+    for child in running {
+        assert_ok(&child.wait_with_output().unwrap(), "add");
+    }
+
+    let mut on_remote = cards_on_remote(&sb, &remote);
+    on_remote.sort();
+    let expected: Vec<String> = (1..=6).map(|i| format!(".kando/columns/backlog/{i}.md")).collect();
+    assert_eq!(on_remote, expected);
+
+    // Nothing is left half done in the shadow, and the lock file stayed out
+    // of the board.
+    let shadow = sb.shadow();
+    assert_eq!(sb.git(&shadow, &["status", "--porcelain"]), "");
+    assert!(!sb.git(&remote, &["ls-tree", "-r", "--name-only", "kando"]).contains(".lock"));
+}
+
+/// Wait until `child` has written `bytes` of output, without reading any
+/// more than that. Panics instead of hanging when the output never comes.
+/// The returned pipe has to stay open, or the child fails on its next write.
+fn wait_for_output(child: &mut std::process::Child, bytes: usize) -> std::process::ChildStdout {
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; bytes];
+        let read = std::io::Read::read_exact(&mut stdout, &mut buf);
+        let _ = tx.send((read, stdout));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok((Ok(()), stdout)) => stdout,
+        other => {
+            let _ = child.kill();
+            panic!("the command did not print {bytes} bytes: {:?}", other.map(|(read, _)| read));
+        }
+    }
+}
+
+/// A command started while the test holds the board, with what it writes to
+/// stderr going to a file so it can be read while the command still runs.
+struct Waiting {
+    what: String,
+    child: std::process::Child,
+    stderr: PathBuf,
+}
+
+impl Waiting {
+    fn start(sb: &Sandbox, dir: &Path, args: &[&str]) -> Self {
+        let what = args.join(" ");
+        let stderr = sb.root().join(format!("stderr-{}.txt", what.replace([' ', '-'], "_")));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kando"));
+        cmd.args(args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).unwrap());
+        sb.isolate(&mut cmd);
+        Waiting { what, child: cmd.spawn().unwrap(), stderr }
+    }
+
+    /// Come back once the command has said that it is waiting. A command
+    /// that finishes instead did not wait for the board at all.
+    fn until_it_says_so(&mut self) {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let said = std::fs::read_to_string(&self.stderr).unwrap_or_default();
+            if said.contains("Waiting for another kando to finish with this board") {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("`kando {}` did not wait for the board, it ended with {status}: {said}", self.what);
+            }
+            assert!(std::time::Instant::now() < give_up, "`kando {}` never said it was waiting", self.what);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn finish(self) -> Output {
+        self.child.wait_with_output().unwrap()
+    }
+}
+
+/// Reading waits as well here, because it pulls first and the pull rewrites
+/// the board.
+#[test]
+fn commands_on_a_synced_board_wait_for_it_reads_included() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+
+    let shadow_root = sb.shadow();
+    let ctx = kando_core::BoardContext {
+        kando_dir: shadow_root.join(".kando"),
+        project_root: work.clone(),
+        mode: kando_core::BoardMode::GitSync { shadow_root, branch: "kando".into() },
+    };
+    let held = ctx.lock(std::time::Duration::ZERO).unwrap();
+    let mut waiting: Vec<Waiting> = [vec!["add", "patient"], vec!["list"], vec!["sync"], vec!["init", "--git"]]
+        .iter()
+        .map(|args| Waiting::start(&sb, &work, args))
+        .collect();
+    for command in &mut waiting {
+        command.until_it_says_so();
+    }
+    drop(held);
+    for command in waiting {
+        let what = command.what.clone();
+        assert_ok(&command.finish(), &what);
+    }
+    assert_eq!(cards_on_remote(&sb, &remote), [".kando/columns/backlog/1.md"]);
+}
+
+/// A local board that syncs to a branch. Turning sync on, a sync and the move
+/// to a shadow clone all change the board, so all three wait for it.
+#[test]
+fn sync_and_migrate_wait_for_a_local_board() {
+    let sb = Sandbox::new();
+    let (_remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "enable sync");
+    assert_ok(&sb.kando(&work, &["add", "one"]), "add");
+    let ctx = kando_core::BoardContext {
+        kando_dir: work.join(".kando"),
+        project_root: work.clone(),
+        mode: kando_core::BoardMode::Local,
+    };
+
+    for args in [vec!["init", "--git"], vec!["sync"], vec!["migrate"]] {
+        let held = ctx.lock(std::time::Duration::ZERO).unwrap();
+        let mut command = Waiting::start(&sb, &work, &args);
+        command.until_it_says_so();
+        drop(held);
+        assert_ok(&command.finish(), &args.join(" "));
+    }
+    assert!(work.join(".kando.toml").exists(), "the board was not migrated");
+}
+
+/// A command whose output nobody reads fills the pipe and stops there. It must
+/// have let go of the board by then, or `kando log | less` would keep everyone
+/// else out for as long as the pager is open.
+#[test]
+fn a_reader_stuck_on_its_output_does_not_keep_a_synced_board_locked() {
+    let sb = Sandbox::new();
+    let (_remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+    assert_ok(&sb.kando(&work, &["add", "one"]), "add");
+
+    // Far more output than a pipe holds, for the log and for the card list.
+    let shadow = sb.shadow();
+    let line = r#"{"ts":"2026-01-01T00:00:00Z","action":"create","id":"1","title":"one","column":"Backlog"}"#;
+    std::fs::write(shadow.join(".kando/activity.log"), format!("{line}\n").repeat(5000)).unwrap();
+    std::fs::write(
+        shadow.join(".kando/columns/backlog/900.md"),
+        format!(
+            "---\nid = \"900\"\ntitle = \"{}\"\ncreated = \"2025-06-01T10:00:00Z\"\nupdated = \"2025-06-01T10:00:00Z\"\n---\n",
+            "long ".repeat(60_000)
+        ),
+    )
+    .unwrap();
+
+    for args in [vec!["log"], vec!["--json", "list"]] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kando"));
+        cmd.args(&args)
+            .current_dir(&work)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        sb.isolate(&mut cmd);
+        let mut reader = cmd.spawn().unwrap();
+
+        // Once the first bytes are here the command is printing. Nothing
+        // more is read, so it gets stuck with most of its output unsent.
+        let _unread = wait_for_output(&mut reader, 512);
+
+        let started = std::time::Instant::now();
+        let out = sb.kando(&work, &["add", "while someone reads"]);
+        let took = started.elapsed();
+        reader.kill().unwrap();
+        reader.wait().unwrap();
+
+        assert_ok(&out, &format!("add while `kando {}` is stuck", args.join(" ")));
+        assert!(took < std::time::Duration::from_secs(30), "add waited {took:?} for `kando {}`", args.join(" "));
+    }
+}
+
+#[test]
+fn two_inits_at_once_end_up_with_one_board() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+
+    let running: Vec<_> = (0..2)
+        .map(|_| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_kando"));
+            cmd.args(["init", "--git", "--name", "Shared"])
+                .current_dir(&work)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            sb.isolate(&mut cmd);
+            cmd.spawn().unwrap()
+        })
+        .collect();
+    let outputs: Vec<Output> = running.into_iter().map(|c| c.wait_with_output().unwrap()).collect();
+    for out in &outputs {
+        assert_ok(out, "init --git");
+    }
+    // One of them makes the board. The other finds it there, whether it
+    // waited behind the first one or only started after it.
+    let said: Vec<String> = outputs.iter().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).collect();
+    assert_eq!(said.iter().filter(|s| s.contains("Initialized Kando board")).count(), 1, "{said:?}");
+
+    assert_ok(&sb.kando(&work, &["add", "first"]), "add");
+    assert_eq!(cards_on_remote(&sb, &remote), [".kando/columns/backlog/1.md"]);
+}
+
+#[test]
+fn following_the_log_does_not_keep_a_synced_board_locked() {
+    let sb = Sandbox::new();
+    let (_remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+    assert_ok(&sb.kando(&work, &["add", "one"]), "add");
+    // An edit is logged, so the follower has something to print.
+    assert_ok(&sb.kando(&work, &["edit", "1", "--title", "renamed"]), "edit");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kando"));
+    cmd.args(["log", "--follow"])
+        .current_dir(&work)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    sb.isolate(&mut cmd);
+    let mut follower = cmd.spawn().unwrap();
+
+    // The follower pulls first, with the board locked, and then has to let
+    // go. Its first output shows it is past that point. A command that could
+    // not get the lock after that would wait for a minute.
+    let _unread = wait_for_output(&mut follower, 1);
+    let started = std::time::Instant::now();
+    let out = sb.kando(&work, &["add", "two"]);
+    follower.kill().unwrap();
+    follower.wait().unwrap();
+    assert_ok(&out, "add while the log is followed");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "add waited for the follower");
+}
+
+#[test]
+fn migrate_does_not_take_the_lock_file_along() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+
+    // A local board that syncs to a branch, the older way of sharing one.
+    assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "enable sync");
+    assert_ok(&sb.kando(&work, &["add", "one"]), "add");
+    assert_ok(&sb.kando(&work, &["sync"]), "sync");
+    assert!(work.join(".kando/.lock").exists());
+
+    assert_ok(&sb.kando(&work, &["migrate"]), "migrate");
+    assert!(!work.join(".kando").exists(), "the local board should be gone");
+    assert!(work.join(".kando.toml").exists());
+
+    let on_remote = sb.git(&remote, &["ls-tree", "-r", "--name-only", "kando"]);
+    assert!(on_remote.contains(".kando/columns/backlog/1.md"), "{on_remote}");
+    assert!(!on_remote.contains(".lock"), "{on_remote}");
+    assert!(!sb.shadow().join(".kando/.lock").exists());
+
+    // The migrated board still takes changes.
+    assert_ok(&sb.kando(&work, &["add", "two"]), "add after migrate");
+    assert_eq!(cards_on_remote(&sb, &remote).len(), 2);
 }
