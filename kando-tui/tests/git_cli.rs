@@ -1,8 +1,9 @@
 //! `kando init --git` and `kando sync` against a real git remote.
 //!
-//! The binary runs as a child process with HOME, the XDG directories and git's
-//! system config pointed at a temporary directory, so the shadow clone lands
-//! there and the user's own cache and git config are never touched.
+//! The binary runs as a child process with HOME, the XDG directories,
+//! `KANDO_CACHE_DIR` and git's system config pointed at a temporary directory,
+//! so the shadow clone lands there and the user's own cache and git config are
+//! never touched.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -34,11 +35,18 @@ impl Sandbox {
         self.root().join("home")
     }
 
+    /// Named `.kando` like the default cache folder, so the tests see the same
+    /// layout a user has.
+    fn cache(&self) -> PathBuf {
+        self.home().join("cache").join(".kando")
+    }
+
     fn isolate(&self, cmd: &mut Command) {
         let home = self.home();
         cmd.env("HOME", &home)
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("KANDO_CACHE_DIR", self.cache())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_AUTHOR_NAME", "Kando Test")
@@ -71,6 +79,15 @@ impl Sandbox {
         cmd.output().unwrap()
     }
 
+    /// Like `kando`, with `KANDO_CACHE_DIR` set to `cache_dir`.
+    fn kando_with_cache_dir(&self, dir: &Path, cache_dir: &str, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kando"));
+        cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null());
+        self.isolate(&mut cmd);
+        cmd.env("KANDO_CACHE_DIR", cache_dir);
+        cmd.output().unwrap()
+    }
+
     /// A bare remote with a `main` branch, and a fresh clone of it to run
     /// kando in.
     fn remote_and_work(&self) -> (PathBuf, PathBuf) {
@@ -93,12 +110,9 @@ impl Sandbox {
 
     /// The single shadow clone kando made under the sandbox cache.
     fn shadow(&self) -> PathBuf {
-        let home = self.home();
-        let found: Vec<PathBuf> = [home.join("Library/Caches/.kando"), home.join(".cache/.kando")]
-            .iter()
-            .filter(|d| d.is_dir())
-            .flat_map(|d| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()))
-            .collect();
+        let found: Vec<PathBuf> = std::fs::read_dir(self.cache())
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
         assert_eq!(found.len(), 1, "expected one shadow, found {found:?}");
         found.into_iter().next().unwrap()
     }
@@ -244,4 +258,54 @@ fn a_folder_next_to_the_cache_has_no_board() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "list should fail without a board");
     assert!(stderr.contains("no kando board found"), "stderr: {stderr}");
+}
+
+/// The default cache can still be there from before `KANDO_CACHE_DIR` was set.
+/// Windows keeps it outside HOME, so this only runs where the sandbox holds it.
+#[cfg(unix)]
+#[test]
+fn a_folder_next_to_the_default_cache_has_no_board() {
+    let sandbox = Sandbox::new();
+    let system_cache = if cfg!(target_os = "macos") { "Library/Caches" } else { ".cache" };
+    let system_cache = sandbox.home().join(system_cache);
+    std::fs::create_dir_all(system_cache.join(".kando").join("0123456789abcdef")).unwrap();
+    let project = system_cache.join("project");
+    std::fs::create_dir(&project).unwrap();
+
+    let out = sandbox.kando(&project, &["list"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "list should fail without a board");
+    assert!(stderr.contains("no kando board found"), "stderr: {stderr}");
+}
+
+#[test]
+fn a_kando_cache_dir_that_is_not_absolute_is_refused() {
+    let sandbox = Sandbox::new();
+    let board = sandbox.root().join("board");
+    std::fs::create_dir(&board).unwrap();
+    assert_ok(&sandbox.kando(&board, &["init"]), "init");
+
+    // With no arguments kando starts the TUI. The value is checked before
+    // the terminal is touched, so the error is about the variable and not
+    // about the missing terminal.
+    for args in [&["list"][..], &[][..]] {
+        let out = sandbox.kando_with_cache_dir(&board, "~/cache", args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "kando {args:?} should fail");
+        assert!(
+            stderr.contains("KANDO_CACHE_DIR must be an absolute path, got \"~/cache\""),
+            "kando {args:?} stderr: {stderr}"
+        );
+    }
+    assert!(!board.join("~").exists(), "a folder named ~ was created");
+}
+
+#[test]
+fn an_empty_kando_cache_dir_counts_as_not_set() {
+    let sandbox = Sandbox::new();
+    let board = sandbox.root().join("board");
+    std::fs::create_dir(&board).unwrap();
+    assert_ok(&sandbox.kando(&board, &["init"]), "init");
+
+    assert_ok(&sandbox.kando_with_cache_dir(&board, "", &["list"]), "list");
 }

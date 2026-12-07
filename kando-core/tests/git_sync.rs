@@ -9,9 +9,11 @@
 //! without complaint and loses a card, was invisible to all of it.
 //!
 //! `shadow_dir_for` resolves into the user cache directory, keyed by a hash of
-//! the remote URL. `isolate` points HOME and the XDG directories at a temporary
-//! directory before any test runs, so the shadows land there and git sees no
-//! global or system config. Each test also uses its own temporary remote, so
+//! the remote URL. `isolate` points HOME, the XDG directories and
+//! `KANDO_CACHE_DIR` at a temporary directory before any test runs, so the
+//! shadows land there and git sees no global or system config. Windows picks
+//! its cache folder without looking at HOME, which is why `KANDO_CACHE_DIR` is
+//! set as well. Each test also uses its own temporary remote, so
 //! the hashes differ and tests cannot collide, and each wraps the shadow in a
 //! `ShadowGuard` that removes it afterwards.
 
@@ -54,6 +56,7 @@ fn isolate() -> &'static Path {
             std::env::set_var("HOME", &home);
             std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
             std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+            std::env::set_var("KANDO_CACHE_DIR", home.join("cache").join(".kando"));
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             for var in [
                 "GIT_AUTHOR_NAME",

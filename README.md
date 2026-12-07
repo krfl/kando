@@ -207,7 +207,7 @@ kando sync-status
 ```
 
 How it works:
-- Kando creates a "shadow clone" of your git repo in a hidden directory
+- Kando creates a "shadow clone" of your git repo in a hidden directory. Set `KANDO_CACHE_DIR` to an absolute path to keep it somewhere else.
 - **TUI:** Changes are committed and pushed automatically as you work. No manual sync needed.
 - **CLI:** Changes are written to disk only. Run `kando sync` after CLI mutations to push them to the remote
 - When offline, changes are saved locally and synced when you're back online

@@ -97,17 +97,17 @@ fn validate_slug(slug: &str) -> Result<(), StorageError> {
 
 /// Find the .kando directory by walking up from `start`.
 pub fn find_kando_dir(start: &Path) -> Result<PathBuf, StorageError> {
-    find_kando_dir_outside(start, &crate::board::sync::cache_root())
+    use crate::board::sync::{cache_root, default_cache_root};
+    find_kando_dir_outside(start, &[cache_root(), default_cache_root()])
 }
 
-/// Like `find_kando_dir`, but skips `cache_root`. The folder kando keeps
-/// its shadow clones in is also named `.kando`, so kando would take it for
-/// a board in any folder under its parent.
-fn find_kando_dir_outside(start: &Path, cache_root: &Path) -> Result<PathBuf, StorageError> {
-    let cache_root = fs::canonicalize(cache_root).ok();
-    let is_cache_root = |candidate: &Path| match &cache_root {
-        Some(root) => fs::canonicalize(candidate).is_ok_and(|c| &c == root),
-        None => false,
+/// Like `find_kando_dir`, but skips `cache_roots`. The default folder for
+/// shadow clones is also named `.kando`, so kando would take it for a board
+/// in any folder under its parent.
+fn find_kando_dir_outside(start: &Path, cache_roots: &[PathBuf]) -> Result<PathBuf, StorageError> {
+    let cache_roots: Vec<PathBuf> = cache_roots.iter().filter_map(|root| fs::canonicalize(root).ok()).collect();
+    let is_cache_root = |candidate: &Path| {
+        !cache_roots.is_empty() && fs::canonicalize(candidate).is_ok_and(|c| cache_roots.contains(&c))
     };
     let mut dir = start.to_path_buf();
     loop {
@@ -1509,7 +1509,7 @@ mod tests {
         let project = dir.path().join("cache/project/src");
         fs::create_dir_all(&project).unwrap();
 
-        let found = find_kando_dir_outside(&project, &cache_root);
+        let found = find_kando_dir_outside(&project, &[cache_root]);
         assert!(matches!(found, Err(StorageError::NotFound(_))), "found {found:?}");
     }
 
@@ -1524,7 +1524,20 @@ mod tests {
         let project = dir.path().join("cache/project");
         fs::create_dir_all(&project).unwrap();
 
-        let found = find_kando_dir_outside(&project, &cache_root);
+        let found = find_kando_dir_outside(&project, &[cache_root]);
+        assert!(matches!(found, Err(StorageError::NotFound(_))), "found {found:?}");
+    }
+
+    #[test]
+    fn the_default_cache_folder_is_skipped_when_another_one_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let (default_root, _) = cache_with_a_shadow(dir.path());
+        let chosen = dir.path().join("chosen");
+        fs::create_dir_all(&chosen).unwrap();
+        let project = dir.path().join("cache/project");
+        fs::create_dir_all(&project).unwrap();
+
+        let found = find_kando_dir_outside(&project, &[chosen, default_root]);
         assert!(matches!(found, Err(StorageError::NotFound(_))), "found {found:?}");
     }
 
@@ -1536,7 +1549,7 @@ mod tests {
         let project = dir.path().join("cache/project");
         fs::create_dir_all(&project).unwrap();
 
-        let found = find_kando_dir_outside(&project, &cache_root).unwrap();
+        let found = find_kando_dir_outside(&project, &[cache_root]).unwrap();
         assert_eq!(found, dir.path().join(".kando"));
     }
 
@@ -1548,7 +1561,7 @@ mod tests {
         let nested = shadow.join("src");
         fs::create_dir_all(&nested).unwrap();
 
-        let found = find_kando_dir_outside(&nested, &cache_root).unwrap();
+        let found = find_kando_dir_outside(&nested, &[cache_root]).unwrap();
         assert_eq!(found, shadow.join(".kando"));
     }
 
