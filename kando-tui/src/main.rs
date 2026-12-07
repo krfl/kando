@@ -1,5 +1,6 @@
 mod app;
 mod input;
+mod term;
 mod ui;
 
 use std::env;
@@ -3471,7 +3472,7 @@ fn cmd_hooks_cli(cwd: &Path, action: Option<HooksAction>, json: bool) -> color_e
 }
 
 fn cmd_tui(cwd: &Path, nerd_font_flag: bool) -> color_eyre::Result<()> {
-    let mut terminal = ratatui::init();
+    let mut terminal = term::init().wrap_err("failed to initialize terminal")?;
     let result = app::run(&mut terminal, cwd, nerd_font_flag);
     ratatui::restore();
     result
