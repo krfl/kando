@@ -281,6 +281,18 @@ fn stop(child: &mut Child) {
             }
         }
     }
+    // On Windows `git` is a small program that starts the real one. Killing
+    // only the first leaves the second running, still holding whatever it
+    // was given to write to, so the whole tree is taken down.
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
