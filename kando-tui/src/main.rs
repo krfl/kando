@@ -15,8 +15,22 @@ use kando_core::board::storage::{append_activity, init_board, init_board_at, loa
 use kando_core::board::lock::{BoardLock, LockError};
 use kando_core::board::{Card, Priority, generate_slug, normalize_column_orders, slug_for_rename, slug_to_name};
 
+/// Shown at the end of `kando --help`.
+const ENVIRONMENT_HELP: &str = "\
+Environment variables:
+  KANDO_CACHE_DIR        Where the shadow clones of git-synced boards are kept.
+                         An absolute path.
+  KANDO_NETWORK_TIMEOUT  Seconds to wait for a git remote that does not answer
+                         [default: 10]. That is the wait for the TUI when it
+                         starts or pulls and for a command with no terminal
+                         (cron, CI). A command like `kando sync` run at a
+                         terminal waits three times as long (30), and the push
+                         after a change in the TUI three tenths as long (3).
+                         0 means no limit. Giving up loses no work: it stays
+                         committed and is pushed later.";
+
 #[derive(Parser)]
-#[command(name = "kando", about = "A keyboard-first Kanban TUI", version)]
+#[command(name = "kando", about = "A keyboard-first Kanban TUI", version, after_long_help = ENVIRONMENT_HELP)]
 struct Cli {
     /// Use Nerd Font glyphs instead of ASCII icons
     #[arg(long, visible_alias = "nf", global = true)]
@@ -558,7 +572,9 @@ fn main() {
     // Install color_eyre for unexpected panics/errors (developer bugs).
     let _ = color_eyre::install();
     let cli = Cli::parse();
-    if let Some(problem) = kando_core::board::sync::cache_dir_problem() {
+    let setting_problem = kando_core::board::sync::cache_dir_problem()
+        .or_else(kando_core::board::sync::network_timeout_problem);
+    if let Some(problem) = setting_problem {
         eprintln!("error: {problem}");
         std::process::exit(1);
     }
@@ -990,7 +1006,12 @@ fn report_sync_pull(
     match status {
         SyncStatus::Updated => println!("Pulled changes from remote."),
         SyncStatus::AlreadyUpToDate => println!("Already up to date."),
-        SyncStatus::Offline => println!("Could not reach remote (offline)."),
+        SyncStatus::Offline => {
+            println!("Could not reach remote (offline).");
+            if let Some(reason) = sync_state.last_error.as_deref() {
+                println!("  {reason}");
+            }
+        }
         SyncStatus::Conflict => {
             bail!(
                 "{} Changes are saved locally and nothing was pushed.",
@@ -2131,14 +2152,14 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
                     }
 
                     // Remote reachable
-                    let ls_remote = std::process::Command::new("git")
-                        .args(["ls-remote", "--exit-code", "--quiet", &url])
-                        .current_dir(root)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                    let ls_remote = sync::run_network_git(
+                        std::process::Command::new("git")
+                            .args(["ls-remote", "--exit-code", "--quiet", &url])
+                            .current_dir(root),
+                        sync::network_limit(),
+                    );
                     match ls_remote {
-                        Ok(status) if status.success() => {
+                        Ok(out) if out.status.success() => {
                             checks.push(DoctorCheck {
                                 name: "remote_reachable".into(),
                                 passed: true,
@@ -6838,5 +6859,15 @@ mod tests {
         let mut lock = None;
         with_board_unlocked(&ctx, &mut lock, || ()).unwrap();
         assert!(lock.is_none());
+    }
+
+    #[test]
+    fn the_long_help_explains_the_environment_variables() {
+        use clap::CommandFactory;
+        let long = Cli::command().render_long_help().to_string();
+        assert!(long.contains("KANDO_CACHE_DIR"), "{long}");
+        assert!(long.contains("KANDO_NETWORK_TIMEOUT  Seconds to wait for a git remote that does not answer"), "{long}");
+        let short = Cli::command().render_help().to_string();
+        assert!(!short.contains("KANDO_NETWORK_TIMEOUT"), "{short}");
     }
 }

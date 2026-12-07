@@ -208,10 +208,29 @@ kando sync-status
 
 How it works:
 - Kando creates a "shadow clone" of your git repo in a hidden directory. Set `KANDO_CACHE_DIR` to an absolute path to keep it somewhere else.
+- Kando stops waiting for a remote that does not answer. See [When the remote does not answer](#when-the-remote-does-not-answer).
 - **TUI:** Changes are committed and pushed automatically as you work. No manual sync needed.
-- **CLI:** Changes are written to disk only. Run `kando sync` after CLI mutations to push them to the remote
+- **CLI:** A command that changes the board pulls first and pushes afterwards. `kando sync` does both on its own.
 - When offline, changes are saved locally and synced when you're back online
 - Each team member can work on the same board, and changes merge automatically
+
+### When the remote does not answer
+
+A connection can die without telling anyone, for example while a laptop sleeps. Kando does not wait forever for a remote that says nothing. How long it waits depends on who is waiting:
+
+| Who is waiting | By default | With `KANDO_NETWORK_TIMEOUT=20` |
+|---|---|---|
+| You, for a command such as `kando sync` that you ran at a terminal | 30 seconds | 60 seconds |
+| The TUI when it starts or pulls, or a command with no terminal (cron, CI) | 10 seconds | 20 seconds |
+| You, for the push after a change in the TUI | 3 seconds | 6 seconds |
+
+`KANDO_NETWORK_TIMEOUT` is the middle number, in seconds. The other two are always three times and three tenths of it, so to give the push in the TUI 9 seconds you set it to 30. Set it to `0` and Kando waits as long as it takes, everywhere. Anything that is not a number from 0 to 86400, like `30s`, stops Kando with an error.
+
+A pull or a push has to finish within that time, because git says nothing until it is done. So a remote that is slow but alive can run into the limit too. If Kando keeps giving up on a remote that works, raise the number. The first clone of a board can take as long as it needs. Kando only gives up on it when nothing has arrived for that long.
+
+At a terminal the wait is longer because git or ssh may be asking you for a passphrase. Kando cannot see that prompt, so the time you take to type counts as waiting. A change in the TUI gets less because the screen stands still until the push is done.
+
+Nothing is lost when Kando gives up. Your changes are saved and committed on your machine. The TUI leaves the remote alone for a minute and then tries again by itself. From the command line they go out with the next change or with `kando sync`. The number in a "gave up" message is the wait from your row in the table, not the value of the variable.
 
 ## Board Policies
 
@@ -254,7 +273,7 @@ kando config archive-after-days 7
 
 You can manage cards from the command line too, which is what you want for scripts and automation.
 
-**Important:** CLI commands write changes to disk but do not automatically sync with the remote. If your board uses git sync, run `kando sync` after any mutations to push your changes.
+If your board uses git sync, each command pulls before it runs and pushes what it changed. Run `kando sync` if a push did not get through.
 
 ```sh
 # Add a card
@@ -281,7 +300,7 @@ kando edit 3 --priority high --tag-add backend --assignee-add alice
 # Delete a card (soft-delete, recoverable from trash)
 kando delete 3
 
-# Sync changes to remote (required after CLI mutations)
+# Pull and push now
 kando sync
 ```
 
