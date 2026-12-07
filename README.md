@@ -439,6 +439,8 @@ kando tags --csv | sort -t, -k2 -rn # tags sorted by count
 
 All board data lives in a `.kando/` directory in your project/branch.
 
+A local board also has a `.lock` file there, which git ignores. It makes two Kando commands on the same machine take turns, so that neither loses the other's changes.
+
 Each card is a regular Markdown file with TOML frontmatter:
 
 ```markdown

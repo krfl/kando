@@ -11,7 +11,14 @@ use kando_core::board::Board;
 
 pub fn render_status_bar(f: &mut Frame, area: Rect, state: &AppState, board: &Board) {
     // Full-line modes (Filter, Input, Confirm) take over the entire bar
-    if let Some(line) = render_full_line_mode(state) {
+    if let Some(mut line) = render_full_line_mode(state) {
+        // An error still has to be seen. With a prompt open it usually says
+        // why the answer just given did not go through, a busy board for
+        // one, and the prompt stays open for another try.
+        if let (Some(error), NotificationLevel::Error) = (&state.notification, state.notification_level) {
+            line.spans.push(Span::raw("   "));
+            line.spans.push(Span::styled(error.as_str(), Style::default().fg(Theme::STATUS_ERROR)));
+        }
         let paragraph = Paragraph::new(line).style(Theme::status_style());
         f.render_widget(paragraph, area);
         return;
@@ -541,5 +548,48 @@ mod tests {
         assert_eq!(spans.len(), 5);
         assert!(spans[0].content.starts_with(". "));
         assert_eq!(spans[1].content.as_ref(), "my-project");
+    }
+
+    fn status_line(state: &AppState) -> String {
+        let board = Board {
+            name: "work".into(),
+            next_card_id: 1,
+            policies: Default::default(),
+            sync_branch: None,
+            nerd_font: false,
+            created_at: None,
+            columns: Vec::new(),
+        };
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
+        terminal.draw(|f| render_status_bar(f, f.area(), state, &board)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.width).map(|x| buffer[(x, 0)].symbol()).collect()
+    }
+
+    #[test]
+    fn an_error_is_shown_next_to_an_open_prompt() {
+        let prompts = [
+            Mode::Input {
+                prompt: "New card",
+                buf: buf("Typed with care", 15),
+                on_confirm: crate::app::InputTarget::NewCardTitle,
+                completion: None,
+            },
+            Mode::Confirm { prompt: "Delete card?", on_confirm: crate::app::ConfirmTarget::DeleteCard("1".into()) },
+            Mode::Filter { buf: buf("needle", 6) },
+        ];
+        for mode in prompts {
+            let mut state = AppState::new();
+            state.mode = mode;
+            let without = status_line(&state);
+            state.notify_error("Another kando is using the board");
+            let with = status_line(&state);
+            assert!(with.contains("Another kando is using the board"), "{with:?}");
+            assert!(with.starts_with(without.trim_end()), "the prompt changed: {with:?}");
+
+            // A plain notice does not crowd the prompt.
+            state.notify("Card moved");
+            assert_eq!(status_line(&state), without);
+        }
     }
 }

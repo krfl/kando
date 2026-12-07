@@ -811,6 +811,76 @@ fn local_toml_survives_the_first_pull_on_a_fresh_shadow() {
     assert!(f.kando_dir().join("scratch/notes.txt").exists());
 }
 
+/// The lock is held the whole time, as it is in real use. On Windows a file
+/// that is locked cannot even be read, so a sync that tried to copy it would
+/// fail.
+#[test]
+fn the_lock_file_stays_out_of_a_sync() {
+    use kando_core::{BoardContext, BoardMode};
+
+    let f = fixture("kando", true);
+    let ctx = BoardContext {
+        kando_dir: f.kando_dir(),
+        project_root: f.work.clone(),
+        mode: BoardMode::Local,
+    };
+    let _lock = ctx.lock(std::time::Duration::ZERO).unwrap();
+    // Without the ignore entry, so nothing but kando itself keeps it local.
+    std::fs::remove_file(f.kando_dir().join(".gitignore")).unwrap();
+
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::AlreadyUpToDate);
+    assert!(f.kando_dir().join(".lock").exists(), "the first pull removed the lock file");
+    write_card(&f.kando_dir(), "backlog", "2", "Second card");
+    assert_eq!(commit_and_push(&mut state, &f.kando_dir(), "sync"), PushOutcome::Pushed);
+    pull(&mut state, &f.kando_dir());
+
+    assert!(f.kando_dir().join(".lock").exists(), "the pull removed the lock file");
+    assert!(!state.shadow_path.join(".kando/.lock").exists());
+    let on_remote = git(&f.remote, &["ls-tree", "-r", "--name-only", "kando"]);
+    assert!(on_remote.contains(".kando/columns/backlog/2.md"), "{on_remote}");
+    assert!(!on_remote.contains(".lock"), "{on_remote}");
+}
+
+/// Two checkouts of one repository, each with a local board, sync through one
+/// shadow clone. While one of them is at it the other has to wait, or it
+/// would commit a board that is only half copied in.
+#[test]
+fn a_local_board_waits_for_the_shadow_clone_it_shares() {
+    use kando_core::{BoardContext, BoardMode};
+
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    pull(&mut state, &f.kando_dir());
+    // Whoever works in the shadow clone holds this lock. For a git-synced
+    // board it is the board's own lock.
+    let shadow_user = BoardContext {
+        kando_dir: state.shadow_path.join(".kando"),
+        project_root: f.work.clone(),
+        mode: BoardMode::GitSync { shadow_root: state.shadow_path.clone(), branch: "kando".into() },
+    };
+    let held = shadow_user.lock(std::time::Duration::ZERO).unwrap();
+
+    let kando_dir = f.kando_dir();
+    let in_shadow = card_path(&state.shadow_path, "backlog", "2");
+    let syncing = std::thread::spawn(move || {
+        write_card(&kando_dir, "backlog", "2", "Second card");
+        let pulled = pull(&mut state, &kando_dir);
+        let pushed = commit_and_push(&mut state, &kando_dir, "sync");
+        (pulled, pushed)
+    });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!syncing.is_finished(), "the sync went ahead in a shadow clone someone else was using");
+    // The pull copies the board into the shadow clone before anything else.
+    assert!(!in_shadow.exists(), "the pull went ahead in a shadow clone someone else was using");
+
+    drop(held);
+    let (pulled, pushed) = syncing.join().unwrap();
+    assert_ne!(pulled, SyncStatus::Offline);
+    assert_eq!(pushed, PushOutcome::Pushed);
+    assert!(git(&f.remote, &["ls-tree", "-r", "--name-only", "kando"]).contains("columns/backlog/2.md"));
+}
+
 #[test]
 fn a_remote_change_and_a_local_change_both_survive_one_pull() {
     let f = fixture("kando", true);

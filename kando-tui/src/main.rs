@@ -5,12 +5,14 @@ mod ui;
 
 use std::env;
 use std::path::Path;
+use std::time::Duration;
 
 use color_eyre::eyre::{bail, WrapErr};
 
 use clap::{Parser, Subcommand};
 
 use kando_core::board::storage::{append_activity, init_board, init_board_at, load_board, load_board_report, resolve_board, save_board, trash_card, remove_column_dir, rename_column_dir, BoardContext, BoardMode};
+use kando_core::board::lock::{BoardLock, LockError};
 use kando_core::board::{Card, Priority, generate_slug, normalize_column_orders, slug_for_rename, slug_to_name};
 
 #[derive(Parser)]
@@ -725,9 +727,27 @@ fn print_user_error(error: &color_eyre::Report) {
                 eprintln!("error: sync I/O failure.");
                 eprintln!("  {e}");
             }
+            kando_core::board::sync::SyncError::ShadowInUse(why) => {
+                eprintln!("error: {why}.");
+                eprintln!("  Nothing was synced. Try again when it has finished.");
+            }
             kando_core::board::sync::SyncError::InvalidBranch { branch, reason } => {
                 eprintln!("error: {branch:?} cannot be used as a sync branch: {reason}.");
                 eprintln!("  Pick a plain branch name such as \"kando\".");
+            }
+        }
+        return;
+    }
+
+    if let Some(lock_err) = error.downcast_ref::<LockError>() {
+        match lock_err {
+            LockError::Busy => {
+                eprintln!("error: another kando is still using this board.");
+                eprintln!("  Nothing was changed. Try again when it has finished.");
+            }
+            LockError::Io(e) => {
+                eprintln!("error: could not lock the board.");
+                eprintln!("  {e}");
             }
         }
         return;
@@ -738,10 +758,121 @@ fn print_user_error(error: &color_eyre::Report) {
     eprintln!("error: {e:#}", e = error);
 }
 
-/// Resolve the board context and initialize sync for git-synced boards.
-/// Returns the context and an optional sync state (pulls latest on init).
-fn resolve_and_sync(cwd: &Path) -> color_eyre::Result<(BoardContext, Option<kando_core::board::sync::SyncState>)> {
+/// What a command is going to do with the board.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
+/// How long a command waits for another kando to finish with the board.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+/// A command that has waited this long says what it is waiting for.
+const LOCK_NOTICE_AFTER: Duration = Duration::from_secs(2);
+
+/// Lock the board, waiting for another kando that is busy with it.
+fn lock_board(ctx: &BoardContext) -> color_eyre::Result<BoardLock> {
+    lock_board_within(ctx, LOCK_NOTICE_AFTER, LOCK_WAIT)
+}
+
+fn lock_board_within(ctx: &BoardContext, notice_after: Duration, wait: Duration) -> color_eyre::Result<BoardLock> {
+    let lock = match ctx.lock(notice_after.min(wait)) {
+        Err(LockError::Busy) if wait > notice_after => {
+            eprintln!("Waiting for another kando to finish with this board...");
+            ctx.lock(wait - notice_after)?
+        }
+        other => other?,
+    };
+    if lock.locks_nothing() {
+        warn_once_that_nothing_is_locked();
+    }
+    Ok(lock)
+}
+
+/// Some file systems cannot lock files. kando works there as it did before
+/// it had a lock, and says so once per command.
+fn warn_once_that_nothing_is_locked() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("warning: this board is on a file system that cannot lock files.");
+        eprintln!("  Two kando commands at the same moment can lose each other's changes.");
+    }
+}
+
+/// The lock the TUI starts up under. Starting up pulls, loads and may run
+/// auto-close in one go.
+///
+/// It is taken before the TUI takes over the screen, so the wait can be seen
+/// and Ctrl-C still works. A board that cannot be locked at all still opens,
+/// so one in a read-only folder can be looked at. Only a board that stays
+/// busy keeps the TUI from starting.
+fn lock_for_tui(ctx: &BoardContext, notice_after: Duration, wait: Duration) -> color_eyre::Result<Option<BoardLock>> {
+    match lock_board_within(ctx, notice_after, wait) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(e) if matches!(e.downcast_ref::<LockError>(), Some(LockError::Io(_))) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Run `f`, which waits for the user (an editor), with the board unlocked so
+/// other kando commands are not held up. A git-synced board is locked again
+/// afterwards, because the caller still has to push what was edited.
+fn with_board_unlocked<T>(
+    ctx: &BoardContext,
+    lock: &mut Option<BoardLock>,
+    f: impl FnOnce() -> T,
+) -> color_eyre::Result<T> {
+    let was_locked = lock.take().is_some();
+    let out = f();
+    if was_locked && ctx.is_git_sync() {
+        *lock = Some(lock_board_after_editing(ctx, LOCK_NOTICE_AFTER, LOCK_WAIT)?);
+    }
+    Ok(out)
+}
+
+/// `lock_board_within` for when the editor has already written its file, so
+/// "nothing was changed" would be wrong.
+fn lock_board_after_editing(ctx: &BoardContext, notice_after: Duration, wait: Duration) -> color_eyre::Result<BoardLock> {
+    lock_board_within(ctx, notice_after, wait).map_err(|e| match e.downcast_ref::<LockError>() {
+        Some(LockError::Busy) if ctx.is_git_sync() => color_eyre::eyre::eyre!(
+            "another kando is still using this board, so the edit is saved but not synced.\n  \
+             Run `kando sync` when it has finished."
+        ),
+        Some(LockError::Busy) => color_eyre::eyre::eyre!(
+            "another kando is still using this board.\n  \
+             The edit is saved, but it is missing from the activity log."
+        ),
+        _ => e,
+    })
+}
+
+/// Resolve, sync and load the board for a command that only shows it.
+///
+/// The lock is let go before this returns. Printing can take as long as
+/// whoever reads the output likes, `kando list | less` for one, and other
+/// kando commands should not have to wait for that.
+fn read_board(cwd: &Path) -> color_eyre::Result<(BoardContext, kando_core::board::Board)> {
+    let (ctx, _sync, _lock) = resolve_and_sync(cwd, Access::Read)?;
+    let board = load_board(&ctx.kando_dir)?;
+    Ok((ctx, board))
+}
+
+/// Resolve the board, lock it and initialize sync for git-synced boards.
+/// Returns the context, an optional sync state (pulls latest on init) and the
+/// lock, which the caller keeps until it is done with the board.
+///
+/// Reading a local board takes no lock. Reading a git-synced one does,
+/// because the pull rewrites the board.
+fn resolve_and_sync(
+    cwd: &Path,
+    access: Access,
+) -> color_eyre::Result<(BoardContext, Option<kando_core::board::sync::SyncState>, Option<BoardLock>)> {
     let ctx = resolve_board(cwd)?;
+    let lock = if access == Access::Write || ctx.is_git_sync() {
+        Some(lock_board(&ctx)?)
+    } else {
+        None
+    };
     let sync_state = match &ctx.mode {
         BoardMode::GitSync { branch, .. } => {
             let mut ss = kando_core::board::sync::init_shadow_for_gitsync(&ctx.project_root, branch)?;
@@ -750,7 +881,7 @@ fn resolve_and_sync(cwd: &Path) -> color_eyre::Result<(BoardContext, Option<kand
         }
         BoardMode::Local => None,
     };
-    Ok((ctx, sync_state))
+    Ok((ctx, sync_state, lock))
 }
 
 fn cmd_init(cwd: &Path, name: &str, git_branch: Option<String>) -> color_eyre::Result<()> {
@@ -763,6 +894,7 @@ fn cmd_init(cwd: &Path, name: &str, git_branch: Option<String>) -> color_eyre::R
             let kando_dir = &ctx.kando_dir;
             let sync_branch = ensure_git_repo(cwd, branch)?;
             if let Some(branch) = sync_branch {
+                let _lock = lock_board(&ctx)?;
                 let mut board = load_board(kando_dir)?;
                 board.sync_branch = Some(branch.to_string());
                 save_board(kando_dir, &board)?;
@@ -786,6 +918,9 @@ fn cmd_init(cwd: &Path, name: &str, git_branch: Option<String>) -> color_eyre::R
                 return Ok(());
             }
         };
+
+        // Two inits at once must not clone into the same folder.
+        let _lock = lock_board(&BoardContext::for_git_sync(cwd, &sync_branch)?)?;
 
         // Initialize shadow clone
         let mut sync_state = sync::init_shadow_for_gitsync(cwd, &sync_branch)
@@ -939,7 +1074,7 @@ fn cmd_add(
     column: Option<&str>,
     json: bool,
 ) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -1030,9 +1165,7 @@ fn cmd_add(
 }
 
 fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, json: bool, csv: bool) -> color_eyre::Result<()> {
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
-    let kando_dir = &ctx.kando_dir;
-    let board = load_board(kando_dir)?;
+    let (_ctx, board) = read_board(cwd)?;
     let today = chrono::Utc::now().date_naive();
 
     // Collect filtered cards per column (shared by JSON, CSV, and human output).
@@ -1129,7 +1262,7 @@ fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, 
 }
 
 fn cmd_move(cwd: &Path, card_id: &str, target: &str, json: bool) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -1176,9 +1309,7 @@ fn cmd_move(cwd: &Path, card_id: &str, target: &str, json: bool) -> color_eyre::
 }
 
 fn cmd_tags(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()> {
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
-    let kando_dir = &ctx.kando_dir;
-    let board = load_board(kando_dir)?;
+    let (_ctx, board) = read_board(cwd)?;
     let tags = board.all_tags();
 
     if json {
@@ -1219,6 +1350,7 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
 
     // For git-synced boards, use shadow sync directly
     if let BoardMode::GitSync { ref branch, .. } = ctx.mode {
+        let _lock = lock_board(&ctx)?;
         let mut sync_state = sync::init_shadow_for_gitsync(&ctx.project_root, branch)
             .wrap_err("Failed to initialize sync")?;
 
@@ -1231,11 +1363,10 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
         return report_sync_push(outcome, &sync_state);
     }
 
-    // Local board: legacy sync path
-    let mut board = load_board(kando_dir)?;
-
-    let branch = match board.sync_branch.as_deref() {
-        Some(b) => b.to_string(),
+    // Local board: legacy sync path. The question below is asked before the
+    // board is locked, so nobody waits while it sits unanswered.
+    let (branch, _lock) = match load_board(kando_dir)?.sync_branch {
+        Some(b) => (b, lock_board(&ctx)?),
         None => {
             print!("No sync branch configured. Enter a branch name to enable sync (or press Enter to cancel): ");
             io::stdout().flush()?;
@@ -1250,10 +1381,12 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
                 Some(b) => b.to_string(),
                 None => return Ok(()),
             };
+            let lock = lock_board(&ctx)?;
+            let mut board = load_board(kando_dir)?;
             board.sync_branch = Some(sync_branch.clone());
             save_board(kando_dir, &board)?;
             println!("Git sync enabled on branch: {sync_branch}");
-            sync_branch
+            (sync_branch, lock)
         }
     };
 
@@ -1270,7 +1403,7 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
 }
 
 fn cmd_config_wip(cwd: &Path, column: &str, limit: u32) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -1297,7 +1430,7 @@ fn cmd_config_wip(cwd: &Path, column: &str, limit: u32) -> color_eyre::Result<()
 }
 
 fn cmd_delete(cwd: &Path, card_id: &str, json: bool) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -1345,7 +1478,7 @@ fn cmd_edit(
     due: Option<&str>,
     json: bool,
 ) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, mut lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -1446,11 +1579,15 @@ fn cmd_edit(
         // (no shell interpolation) to avoid injection via crafted $EDITOR values.
         let mut editor_parts = editor.split_whitespace();
         let editor_bin = editor_parts.next().unwrap(); // checked non-empty above
+        // The editor can stay open for as long as the user likes, and other
+        // kando commands should not have to wait for it.
+        drop(lock.take());
         let status = std::process::Command::new(editor_bin)
             .args(editor_parts)
             .arg(&card_path)
             .status()
             .wrap_err("Failed to launch editor")?;
+        let _lock = lock_board_after_editing(&ctx, LOCK_NOTICE_AFTER, LOCK_WAIT)?;
 
         // Reload to pick up changes made in editor, then touch and save
         let mut board = load_board(kando_dir)?;
@@ -1479,7 +1616,7 @@ fn cmd_edit(
 }
 
 fn cmd_config_stale_days(cwd: &Path, days: u32) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
     board.policies.stale_days = days;
@@ -1496,7 +1633,7 @@ fn cmd_config_stale_days(cwd: &Path, days: u32) -> color_eyre::Result<()> {
 }
 
 fn cmd_config_auto_close_days(cwd: &Path, days: u32) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
     board.policies.auto_close_days = days;
@@ -1513,7 +1650,7 @@ fn cmd_config_auto_close_days(cwd: &Path, days: u32) -> color_eyre::Result<()> {
 }
 
 fn cmd_config_auto_close_target(cwd: &Path, column: &str) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
     board
@@ -1531,7 +1668,7 @@ fn cmd_config_auto_close_target(cwd: &Path, column: &str) -> color_eyre::Result<
 }
 
 fn cmd_config_trash_purge_days(cwd: &Path, days: u32) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
     board.policies.trash_purge_days = days;
@@ -1548,7 +1685,7 @@ fn cmd_config_trash_purge_days(cwd: &Path, days: u32) -> color_eyre::Result<()> 
 }
 
 fn cmd_config_archive_after_days(cwd: &Path, days: u32) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
     board.policies.archive_after_days = days;
@@ -1565,7 +1702,7 @@ fn cmd_config_archive_after_days(cwd: &Path, days: u32) -> color_eyre::Result<()
 }
 
 fn cmd_config_nerd_font(cwd: &Path, value: &str) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
     board.nerd_font = value == "on";
@@ -1579,9 +1716,7 @@ fn cmd_config_nerd_font(cwd: &Path, value: &str) -> color_eyre::Result<()> {
 }
 
 fn cmd_config_show(cwd: &Path, json: bool) -> color_eyre::Result<()> {
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
-    let kando_dir = &ctx.kando_dir;
-    let board = load_board(kando_dir)?;
+    let (_ctx, board) = read_board(cwd)?;
 
     if json {
         let wip_limits: std::collections::HashMap<String, u32> = board.columns.iter()
@@ -1680,6 +1815,9 @@ fn cmd_sync_status(cwd: &Path, json: bool) -> color_eyre::Result<()> {
                         }
                         let output = std::process::Command::new("git")
                             .args(["status", "--porcelain"])
+                            // Only looking. Without this git may lock its index for a
+                            // moment, and a kando saving right then fails to commit.
+                            .env("GIT_OPTIONAL_LOCKS", "0")
                             .current_dir(&shadow)
                             .output();
                         if let Ok(out) = output {
@@ -1724,6 +1862,9 @@ fn cmd_sync_status(cwd: &Path, json: bool) -> color_eyre::Result<()> {
                             // Show pending local changes
                             let output = std::process::Command::new("git")
                                 .args(["status", "--porcelain"])
+                                // Only looking. Without this git may lock its index for a
+                                // moment, and a kando saving right then fails to commit.
+                                .env("GIT_OPTIONAL_LOCKS", "0")
                                 .current_dir(&shadow)
                                 .output();
                             if let Ok(out) = output {
@@ -2070,13 +2211,16 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
 fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool, csv: bool) -> color_eyre::Result<()> {
     use kando_core::board::storage::{load_trash, restore_card};
 
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let access = if action.is_some() { Access::Write } else { Access::Read };
+    // Kept for a restore or a purge. A listing lets go of it before printing.
+    let (ctx, mut sync, lock) = resolve_and_sync(cwd, access)?;
     let kando_dir = &ctx.kando_dir;
 
     match action {
         None => {
             // List trashed cards
             let entries = load_trash(kando_dir);
+            drop(lock);
 
             if json {
                 return print_json(&entries);
@@ -2168,9 +2312,8 @@ fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool, csv: bool) -> 
 }
 
 fn cmd_metrics(cwd: &Path, weeks: Option<u32>, csv: bool, json: bool) -> color_eyre::Result<()> {
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
+    let (ctx, board) = read_board(cwd)?;
     let kando_dir = &ctx.kando_dir;
-    let board = load_board(kando_dir)?;
     let since = weeks.map(|w| chrono::Utc::now() - chrono::TimeDelta::weeks(w as i64));
     let metrics = kando_core::board::metrics::compute_metrics(&board, since, Some(kando_dir));
 
@@ -2189,9 +2332,8 @@ fn cmd_metrics(cwd: &Path, weeks: Option<u32>, csv: bool, json: bool) -> color_e
 fn cmd_show(cwd: &Path, card_id: &str, json: bool) -> color_eyre::Result<()> {
     use std::io::{BufWriter, ErrorKind, Write};
 
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
+    let (ctx, board) = read_board(cwd)?;
     let kando_dir = &ctx.kando_dir;
-    let board = load_board(kando_dir)?;
 
     let (col_idx, card_idx) = board
         .find_card(card_id)
@@ -2243,9 +2385,7 @@ fn cmd_archive_list(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()>
     use std::io::{BufWriter, ErrorKind, Write};
     use chrono::Utc;
 
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
-    let kando_dir = &ctx.kando_dir;
-    let board = load_board(kando_dir)?;
+    let (_ctx, board) = read_board(cwd)?;
 
     let archive_col = board.columns.iter()
         .find(|c| c.slug == "archive")
@@ -2310,9 +2450,7 @@ fn cmd_archive_search(cwd: &Path, query: &str, json: bool, csv: bool) -> color_e
     use std::io::{BufWriter, ErrorKind, Write};
     use chrono::Utc;
 
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
-    let kando_dir = &ctx.kando_dir;
-    let board = load_board(kando_dir)?;
+    let (_ctx, board) = read_board(cwd)?;
 
     let archive_col = board.columns.iter()
         .find(|c| c.slug == "archive")
@@ -2382,7 +2520,7 @@ fn cmd_archive_search(cwd: &Path, query: &str, json: bool, csv: bool) -> color_e
 }
 
 fn cmd_archive_restore(cwd: &Path, card_id: &str, column: &str, json: bool) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -2471,9 +2609,7 @@ fn cmd_col_cli(cwd: &Path, action: Option<ColAction>, json: bool) -> color_eyre:
 }
 
 fn cmd_col_list(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()> {
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
-    let kando_dir = &ctx.kando_dir;
-    let board = load_board(kando_dir)?;
+    let (_ctx, board) = read_board(cwd)?;
 
     if json {
         let entries: Vec<ColumnEntry> = board.columns.iter().enumerate().map(|(i, col)| {
@@ -2541,7 +2677,7 @@ fn cmd_col_add(cwd: &Path, name: &str, after: Option<&str>, json: bool) -> color
         color_eyre::eyre::bail!("Column name cannot be empty");
     }
 
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -2597,7 +2733,7 @@ fn cmd_col_add(cwd: &Path, name: &str, after: Option<&str>, json: bool) -> color
 }
 
 fn cmd_col_remove(cwd: &Path, column: &str, move_to: Option<&str>, json: bool) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -2668,7 +2804,7 @@ fn cmd_col_rename(cwd: &Path, column: &str, new_name: &str, json: bool) -> color
         bail!("New column name cannot be empty");
     }
 
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -2724,7 +2860,7 @@ fn cmd_col_rename(cwd: &Path, column: &str, new_name: &str, json: bool) -> color
 }
 
 fn cmd_col_move(cwd: &Path, column: &str, position: &str, json: bool) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
 
@@ -2799,7 +2935,7 @@ fn cmd_col_move(cwd: &Path, column: &str, position: &str, json: bool) -> color_e
 }
 
 fn cmd_col_hide_cli(cwd: &Path, column: &str, json: bool) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
     let col_idx = resolve_col_cli(&board, column)?;
@@ -2821,7 +2957,7 @@ fn cmd_col_hide_cli(cwd: &Path, column: &str, json: bool) -> color_eyre::Result<
 }
 
 fn cmd_col_show_cli(cwd: &Path, column: &str, json: bool) -> color_eyre::Result<()> {
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let (ctx, mut sync, _lock) = resolve_and_sync(cwd, Access::Write)?;
     let kando_dir = &ctx.kando_dir;
     let mut board = load_board(kando_dir)?;
     let col_idx = resolve_col_cli(&board, column)?;
@@ -2962,11 +3098,15 @@ fn format_log_entry(entry: &serde_json::Value) -> String {
 fn cmd_log(cwd: &Path, stream: bool, json: bool, follow: bool) -> color_eyre::Result<()> {
     use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Seek, SeekFrom, Write};
 
-    let (ctx, _sync) = resolve_and_sync(cwd)?;
+    let (ctx, _sync, lock) = resolve_and_sync(cwd, Access::Read)?;
     let kando_dir = &ctx.kando_dir;
     let log_path = kando_dir.join("activity.log");
 
-    let mut file = match std::fs::File::open(&log_path) {
+    let opened = std::fs::File::open(&log_path);
+    // The rest reads the open file, prints and maybe follows it forever.
+    // None of that should keep other kando commands waiting.
+    drop(lock);
+    let mut file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if json {
@@ -3177,13 +3317,18 @@ fn cmd_template_cli(cwd: &Path, action: Option<TemplateAction>, json: bool) -> c
     use kando_core::board::storage::{load_templates, find_template, save_template, delete_template};
     use kando_core::board::{generate_template_slug, slug_to_name, Template};
 
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let access = match action {
+        None | Some(TemplateAction::List { .. }) => Access::Read,
+        _ => Access::Write,
+    };
+    let (ctx, mut sync, mut lock) = resolve_and_sync(cwd, access)?;
     let kando_dir = &ctx.kando_dir;
 
     match action {
         None | Some(TemplateAction::List { .. }) => {
             let csv_mode = matches!(action, Some(TemplateAction::List { csv: true }));
             let templates = load_templates(kando_dir);
+            drop(lock);
 
             if json {
                 #[derive(Serialize)]
@@ -3271,12 +3416,14 @@ fn cmd_template_cli(cwd: &Path, action: Option<TemplateAction>, json: bool) -> c
             let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
             let editor_trimmed = editor.trim();
             if !editor_trimmed.is_empty() {
-                let status = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("{editor_trimmed} \"$1\""))
-                    .arg("--")
-                    .arg(&path)
-                    .status()?;
+                let status = with_board_unlocked(&ctx, &mut lock, || {
+                    std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(format!("{editor_trimmed} \"$1\""))
+                        .arg("--")
+                        .arg(&path)
+                        .status()
+                })??;
                 if !status.success() {
                     eprintln!("Warning: editor exited with {status}");
                 }
@@ -3296,12 +3443,14 @@ fn cmd_template_cli(cwd: &Path, action: Option<TemplateAction>, json: bool) -> c
             if editor_trimmed.is_empty() {
                 bail!("$EDITOR is not set");
             }
-            let status = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{editor_trimmed} \"$1\""))
-                .arg("--")
-                .arg(&path)
-                .status()?;
+            let status = with_board_unlocked(&ctx, &mut lock, || {
+                std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("{editor_trimmed} \"$1\""))
+                    .arg("--")
+                    .arg(&path)
+                    .status()
+            })??;
             if !status.success() {
                 eprintln!("Warning: editor exited with {status}");
             }
@@ -3334,12 +3483,17 @@ fn cmd_template_cli(cwd: &Path, action: Option<TemplateAction>, json: bool) -> c
 fn cmd_hooks_cli(cwd: &Path, action: Option<HooksAction>, json: bool) -> color_eyre::Result<()> {
     use kando_core::board::hooks::{list_hooks, open_in_editor, scaffold_hook, validate_hook_name};
 
-    let (ctx, mut sync) = resolve_and_sync(cwd)?;
+    let access = match action {
+        None | Some(HooksAction::List) => Access::Read,
+        _ => Access::Write,
+    };
+    let (ctx, mut sync, mut lock) = resolve_and_sync(cwd, access)?;
     let kando_dir = &ctx.kando_dir;
 
     match action {
         None | Some(HooksAction::List) => {
             let hooks = list_hooks(kando_dir);
+            drop(lock);
             let hooks_dir = kando_dir.join("hooks");
 
             if json {
@@ -3424,7 +3578,7 @@ fn cmd_hooks_cli(cwd: &Path, action: Option<HooksAction>, json: bool) -> color_e
             }
 
             println!("Created hook: {name}");
-            open_in_editor(&path)?;
+            with_board_unlocked(&ctx, &mut lock, || open_in_editor(&path))??;
             if let Some(ref mut ss) = sync {
                 ctx.sync_push(ss, &format!("Add hook '{name}'"));
             }
@@ -3442,7 +3596,7 @@ fn cmd_hooks_cli(cwd: &Path, action: Option<HooksAction>, json: bool) -> color_e
                 bail!("Hook '{name}' not found. Use `kando hooks add {name}` to create it.");
             }
 
-            open_in_editor(&hook_path)?;
+            with_board_unlocked(&ctx, &mut lock, || open_in_editor(&hook_path))??;
             if let Some(ref mut ss) = sync {
                 ctx.sync_push(ss, &format!("Edit hook '{name}'"));
             }
@@ -3476,8 +3630,9 @@ fn cmd_hooks_cli(cwd: &Path, action: Option<HooksAction>, json: bool) -> color_e
 }
 
 fn cmd_tui(cwd: &Path, nerd_font_flag: bool) -> color_eyre::Result<()> {
+    let startup_lock = lock_for_tui(&resolve_board(cwd)?, LOCK_NOTICE_AFTER, LOCK_WAIT)?;
     let mut terminal = term::init().wrap_err("failed to initialize terminal")?;
-    let result = app::run(&mut terminal, cwd, nerd_font_flag);
+    let result = app::run(&mut terminal, cwd, nerd_font_flag, startup_lock);
     ratatui::restore();
     result
 }
@@ -3495,6 +3650,14 @@ fn cmd_migrate(cwd: &Path) -> color_eyre::Result<()> {
         bail!("Board is already using shadow-primary storage (.kando.toml exists).");
     }
 
+    // Nothing else may change either copy of the board while it moves.
+    let local_ctx = BoardContext {
+        kando_dir: local_kando_dir.clone(),
+        project_root: cwd.to_path_buf(),
+        mode: BoardMode::Local,
+    };
+    let local_lock = lock_board(&local_ctx)?;
+
     // Step 2: Load board and confirm sync_branch is set
     let board = load_board(&local_kando_dir)?;
     let branch = match board.sync_branch.as_deref() {
@@ -3508,6 +3671,7 @@ fn cmd_migrate(cwd: &Path) -> color_eyre::Result<()> {
     };
 
     // Step 3: Initialize shadow clone
+    let _shadow_lock = lock_board(&BoardContext::for_git_sync(cwd, &branch)?)?;
     let mut sync_state = sync::init_shadow_for_gitsync(cwd, &branch)
         .wrap_err("Failed to initialize shadow clone")?;
 
@@ -3536,7 +3700,9 @@ fn cmd_migrate(cwd: &Path) -> color_eyre::Result<()> {
     let toml_str = toml::to_string_pretty(&kando_toml)?;
     std::fs::write(cwd.join(".kando.toml"), &toml_str)?;
 
-    // Step 7: Remove local .kando/
+    // Step 7: Remove local .kando/. The lock file is in it, and Windows will
+    // not remove a folder that holds an open file.
+    drop(local_lock);
     std::fs::remove_dir_all(&local_kando_dir)?;
 
     println!("Migration complete!");
@@ -6584,5 +6750,93 @@ mod tests {
             false,
         );
         assert!(result.is_err());
+    }
+
+    // ── The board lock ──
+
+    const SOON: Duration = Duration::from_millis(40);
+
+    fn local_board_ctx(dir: &tempfile::TempDir) -> BoardContext {
+        let kando_dir = kando_core::board::storage::init_board(dir.path(), "Test", None).unwrap();
+        BoardContext { kando_dir, project_root: dir.path().to_path_buf(), mode: BoardMode::Local }
+    }
+
+    /// A git-synced board as far as locking goes. There is no clone behind it.
+    fn synced_board_ctx(dir: &tempfile::TempDir) -> BoardContext {
+        let shadow_root = dir.path().join("cache").join("0123456789abcdef");
+        BoardContext {
+            kando_dir: shadow_root.join(".kando"),
+            project_root: dir.path().join("project"),
+            mode: BoardMode::GitSync { shadow_root, branch: "kando".into() },
+        }
+    }
+
+    #[test]
+    fn a_board_that_stays_busy_is_a_lock_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = local_board_ctx(&dir);
+        let _other = ctx.lock(Duration::ZERO).unwrap();
+
+        // Once without reaching the point where the wait is announced, once past it.
+        for (notice_after, wait) in [(SOON * 2, SOON), (SOON, SOON * 2)] {
+            let err = lock_board_within(&ctx, notice_after, wait).unwrap_err();
+            assert!(matches!(err.downcast_ref::<LockError>(), Some(LockError::Busy)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_board_that_stays_busy_after_editing_says_the_edit_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = synced_board_ctx(&dir);
+        let _other = ctx.lock(Duration::ZERO).unwrap();
+
+        let err = lock_board_after_editing(&ctx, SOON, SOON * 2).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("the edit is saved but not synced"), "{message}");
+        assert!(message.contains("kando sync"), "{message}");
+    }
+
+    #[test]
+    fn the_tui_waits_for_a_busy_board_but_opens_one_it_cannot_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = local_board_ctx(&dir);
+        assert!(lock_for_tui(&ctx, SOON, SOON * 2).unwrap().is_some());
+
+        let other = ctx.lock(Duration::ZERO).unwrap();
+        let err = lock_for_tui(&ctx, SOON, SOON * 2).unwrap_err();
+        assert!(matches!(err.downcast_ref::<LockError>(), Some(LockError::Busy)), "{err:?}");
+        drop(other);
+
+        // No lock file can be made in a folder that is not there. A read-only
+        // folder gives the same kind of error.
+        let gone = BoardContext {
+            kando_dir: dir.path().join("nowhere").join(".kando"),
+            project_root: dir.path().join("nowhere"),
+            mode: BoardMode::Local,
+        };
+        assert!(lock_for_tui(&gone, SOON, SOON * 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_editor_gets_the_board_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        for ctx in [local_board_ctx(&dir), synced_board_ctx(&dir)] {
+            let mut lock = Some(ctx.lock(Duration::ZERO).unwrap());
+            let free_meanwhile = with_board_unlocked(&ctx, &mut lock, || ctx.lock(Duration::ZERO).is_ok()).unwrap();
+            assert!(free_meanwhile, "the board stayed locked for {:?}", ctx.mode);
+
+            // Only a synced board has something left to do afterwards.
+            assert_eq!(lock.is_some(), ctx.is_git_sync());
+            assert_eq!(ctx.lock(Duration::ZERO).is_err(), ctx.is_git_sync());
+        }
+    }
+
+    #[test]
+    fn a_command_that_held_no_lock_takes_none_after_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = synced_board_ctx(&dir);
+        let mut lock = None;
+        with_board_unlocked(&ctx, &mut lock, || ()).unwrap();
+        assert!(lock.is_none());
     }
 }
