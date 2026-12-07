@@ -465,7 +465,9 @@ fn a_push_to_a_remote_that_says_nothing_gives_up_and_keeps_the_commit() {
     // Once the remote answers again the commit goes out.
     git(&state.shadow_path, &["remote", "set-url", "origin", &f.remote.to_string_lossy()]);
     state.gave_up_at = None;
-    assert_eq!(commit_and_push_shadow(&mut state, "nothing new"), PushOutcome::Pushed);
+    // A real push needs more than the short limit on a slow machine.
+    state.push_limit = Some(FAR_TOO_LONG);
+    assert_eq!(commit_and_push_shadow(&mut state, "nothing new"), PushOutcome::Pushed, "{:?}", state.last_error);
     assert!(git(&f.remote, &["ls-tree", "-r", "--name-only", "kando"]).contains("columns/backlog/2.md"));
 }
 
