@@ -23,7 +23,7 @@ use std::sync::{Once, OnceLock};
 
 use kando_core::board::sync::{
     commit_and_push, commit_and_push_shadow, init_shadow, init_shadow_for_gitsync, pull,
-    pull_shadow, shadow_dir_for, PushOutcome, SyncError, SyncStatus,
+    pull_shadow, push_pending, shadow_dir_for, PushOutcome, SyncError, SyncStatus,
 };
 
 /// Variables that would point git at another repository.
@@ -345,6 +345,140 @@ fn an_unreachable_remote_reports_offline_and_keeps_the_board() {
         card_path(&f.work, "backlog", "1").exists(),
         "going offline destroyed the local board"
     );
+}
+
+/// A remote that takes every connection and then says nothing, and counts
+/// how often it was called. After twenty seconds it hangs up, so a command
+/// nobody stopped fails its test instead of hanging it.
+struct SilentRemote {
+    url: String,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SilentRemote {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("git://127.0.0.1:{}/board.git", listener.local_addr().unwrap().port());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let hang_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            // Kept open, so the caller sees silence and not a closed line.
+            let mut held = Vec::new();
+            while std::time::Instant::now() < hang_up {
+                match listener.accept() {
+                    Ok((connection, _)) => {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        held.push(connection);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        });
+        SilentRemote { url, calls }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+const SHORT_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// Long enough that only a command nobody stopped takes this long.
+const FAR_TOO_LONG: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[test]
+fn a_pull_from_a_remote_that_says_nothing_gives_up_and_keeps_the_board() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    pull(&mut state, &f.kando_dir());
+    write_card(&f.kando_dir(), "backlog", "2", "Written just before the remote went quiet");
+
+    let remote = SilentRemote::start();
+    git(&state.shadow_path, &["remote", "set-url", "origin", &remote.url]);
+    state.network_limit = Some(SHORT_LIMIT);
+
+    let started = std::time::Instant::now();
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Offline);
+    assert!(started.elapsed() < FAR_TOO_LONG, "gave up after {:?}", started.elapsed());
+    assert_eq!(remote.calls(), 1);
+    assert!(!state.online);
+    let error = state.last_error.clone().unwrap();
+    assert!(error.contains("gave up waiting for the remote"), "{error}");
+    assert!(error.contains("KANDO_NETWORK_TIMEOUT"), "{error}");
+
+    assert!(card_path(&f.work, "backlog", "1").exists());
+    assert!(card_path(&f.work, "backlog", "2").exists(), "the local card is gone");
+    assert_shadow_is_clean(&state.shadow_path);
+}
+
+#[test]
+fn after_giving_up_the_remote_is_left_alone_for_a_minute() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    pull(&mut state, &f.kando_dir());
+    let remote = SilentRemote::start();
+    git(&state.shadow_path, &["remote", "set-url", "origin", &remote.url]);
+    state.network_limit = Some(SHORT_LIMIT);
+    state.push_limit = Some(SHORT_LIMIT);
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Offline);
+    assert_eq!(remote.calls(), 1);
+    let said = state.last_error.clone();
+
+    // A save made right after that is committed and kept, without another wait.
+    write_card(&f.kando_dir(), "backlog", "2", "Saved while the remote is quiet");
+    assert_eq!(commit_and_push(&mut state, &f.kando_dir(), "add 2"), PushOutcome::Failed);
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Offline);
+    assert_eq!(remote.calls(), 1, "the remote was tried again right away");
+    assert_eq!(state.last_error, said, "the reason should still be the one to show");
+    assert!(git(&state.shadow_path, &["log", "--format=%s", "-1"]).contains("add 2"));
+
+    // A minute later it is tried again. An uptime of under a minute leaves
+    // nothing to subtract from, and then this part is skipped.
+    if let Some(over_a_minute_ago) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61)) {
+        state.gave_up_at = Some(over_a_minute_ago);
+        assert_eq!(commit_and_push(&mut state, &f.kando_dir(), "again"), PushOutcome::Failed);
+        assert_eq!(remote.calls(), 2);
+    }
+}
+
+#[test]
+fn a_push_to_a_remote_that_says_nothing_gives_up_and_keeps_the_commit() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    assert_eq!(pull_shadow(&mut state), SyncStatus::AlreadyUpToDate);
+    let remote = SilentRemote::start();
+    git(&state.shadow_path, &["remote", "set-url", "origin", &remote.url]);
+    // A push has a limit of its own, which the TUI makes shorter for saves.
+    state.network_limit = Some(FAR_TOO_LONG);
+    state.push_limit = Some(SHORT_LIMIT);
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "2", "Not pushed yet");
+    let started = std::time::Instant::now();
+    assert_eq!(commit_and_push_shadow(&mut state, "add 2"), PushOutcome::Failed);
+    assert!(started.elapsed() < FAR_TOO_LONG, "gave up after {:?}", started.elapsed());
+    assert_eq!(remote.calls(), 1);
+    assert!(state.last_error.clone().unwrap().contains("gave up waiting for the remote"));
+    assert!(git(&state.shadow_path, &["log", "--format=%s", "-1"]).contains("add 2"));
+
+    // Once the remote answers again the commit goes out.
+    git(&state.shadow_path, &["remote", "set-url", "origin", &f.remote.to_string_lossy()]);
+    state.gave_up_at = None;
+    assert_eq!(commit_and_push_shadow(&mut state, "nothing new"), PushOutcome::Pushed);
+    assert!(git(&f.remote, &["ls-tree", "-r", "--name-only", "kando"]).contains("columns/backlog/2.md"));
+}
+
+#[test]
+fn a_remote_that_answers_clears_the_wait() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    state.network_limit = Some(FAR_TOO_LONG);
+    state.gave_up_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61));
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::AlreadyUpToDate);
+    assert!(state.gave_up_at.is_none());
+    assert!(state.online);
 }
 
 #[test]
@@ -919,6 +1053,28 @@ fn local_changes_committed_by_pull_go_out_with_the_next_push() {
     let fresh = f.clone_as("fresh");
     git(&fresh, &["checkout", "kando"]);
     assert!(card_path(&fresh, "backlog", "5").exists());
+}
+
+#[test]
+fn a_commit_whose_push_failed_goes_out_later_without_a_new_change() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    assert_eq!(pull_shadow(&mut state), SyncStatus::AlreadyUpToDate);
+    assert_eq!(push_pending(&mut state), PushOutcome::NothingToPush);
+
+    // The remote is out of reach for one push.
+    let away = f.remote.with_extension("away");
+    std::fs::rename(&f.remote, &away).unwrap();
+    write_card(&state.shadow_path.join(".kando"), "backlog", "2", "Pushed late");
+    assert_eq!(commit_and_push_shadow(&mut state, "add 2"), PushOutcome::Failed);
+    std::fs::rename(&away, &f.remote).unwrap();
+
+    // The remote answers the pull again. Nothing came in, though git words
+    // that differently when there is a commit waiting to go out.
+    assert!(matches!(pull_shadow(&mut state), SyncStatus::Updated | SyncStatus::AlreadyUpToDate));
+    assert_eq!(push_pending(&mut state), PushOutcome::Pushed);
+    assert!(git(&f.remote, &["ls-tree", "-r", "--name-only", "kando"]).contains("columns/backlog/2.md"));
+    assert!(state.online);
 }
 
 // ── Commit failures ──────────────────────────────────────────────────────────

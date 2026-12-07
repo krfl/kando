@@ -414,6 +414,9 @@ mod tests {
             branch: String::new(),
             online: true,
             last_error: None,
+            network_limit: None,
+            push_limit: None,
+            gave_up_at: None,
         });
         let spans = build_right_zone(&state, "board");
         // board name, space, sync icon, trailing space
@@ -433,6 +436,9 @@ mod tests {
             branch: String::new(),
             online: false,
             last_error: None,
+            network_limit: None,
+            push_limit: None,
+            gave_up_at: None,
         });
         let spans = build_right_zone(&state, "board");
         let icons = super::super::theme::icons(false);
@@ -543,6 +549,9 @@ mod tests {
             branch: String::new(),
             online: true,
             last_error: None,
+            network_limit: None,
+            push_limit: None,
+            gave_up_at: None,
         });
         let spans = build_right_zone(&state, "my-project");
         assert_eq!(spans.len(), 5);

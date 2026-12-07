@@ -22,7 +22,7 @@ toml.workspace = true
 unicode-normalization = "0.1.25"
 
 [target.'cfg(unix)'.dependencies]
-rustix = "1"
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 tempfile.workspace = true

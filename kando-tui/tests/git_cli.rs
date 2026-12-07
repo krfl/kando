@@ -88,6 +88,16 @@ impl Sandbox {
         cmd.output().unwrap()
     }
 
+    /// Like `kando`, with `KANDO_NETWORK_TIMEOUT` set to `timeout`. There is
+    /// no terminal here, so the limit applies.
+    fn kando_with_network_timeout(&self, dir: &Path, timeout: &str, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kando"));
+        cmd.args(args).current_dir(dir).stdin(std::process::Stdio::null());
+        self.isolate(&mut cmd);
+        cmd.env("KANDO_NETWORK_TIMEOUT", timeout);
+        cmd.output().unwrap()
+    }
+
     /// A bare remote with a `main` branch, and a fresh clone of it to run
     /// kando in.
     fn remote_and_work(&self) -> (PathBuf, PathBuf) {
@@ -607,4 +617,124 @@ fn migrate_does_not_take_the_lock_file_along() {
     // The migrated board still takes changes.
     assert_ok(&sb.kando(&work, &["add", "two"]), "add after migrate");
     assert_eq!(cards_on_remote(&sb, &remote).len(), 2);
+}
+
+// ── A remote that does not answer ──
+
+/// The address of a remote that takes a connection and then says nothing.
+/// After twenty seconds it hangs up, so a kando that forgot to give up fails
+/// its test instead of hanging it.
+fn silent_remote() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("git://127.0.0.1:{}/board.git", listener.local_addr().unwrap().port());
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let hang_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut held = Vec::new();
+        while std::time::Instant::now() < hang_up {
+            match listener.accept() {
+                Ok((connection, _)) => held.push(connection),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    });
+    url
+}
+
+/// Less than the twenty seconds after which the silent remote hangs up.
+const QUICKLY: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[test]
+fn a_network_timeout_that_is_not_a_number_is_refused() {
+    let sb = Sandbox::new();
+    let (_remote, work) = sb.remote_and_work();
+
+    for args in [vec!["list"], vec![]] {
+        let out = sb.kando_with_network_timeout(&work, "soon", &args);
+        assert_eq!(out.status.code(), Some(1), "kando {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("error: KANDO_NETWORK_TIMEOUT must be a number of seconds from 0 to 86400, got \"soon\""),
+            "kando {args:?}: {stderr}"
+        );
+    }
+    assert_ok(&sb.kando_with_network_timeout(&work, "", &["--help"]), "an empty setting");
+}
+
+/// The remote here takes the connection and then says nothing. Without a
+/// limit git would wait until the remote hangs up.
+#[test]
+fn a_remote_that_says_nothing_does_not_hang_a_command() {
+    let sb = Sandbox::new();
+    let (_remote, work) = sb.remote_and_work();
+    let url = silent_remote();
+    sb.git(&work, &["remote", "set-url", "origin", &url]);
+    std::fs::write(work.join(".kando.toml"), "branch = \"kando\"\n").unwrap();
+
+    let started = std::time::Instant::now();
+    let out = sb.kando_with_network_timeout(&work, "0.5", &["list"]);
+    assert!(started.elapsed() < QUICKLY, "list took {:?}", started.elapsed());
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("git clone failed: gave up waiting for the remote after 0.5 seconds (see KANDO_NETWORK_TIMEOUT)"), "{stderr}");
+    assert!(stderr.contains("KANDO_NETWORK_TIMEOUT"), "{stderr}");
+    // Half a clone must not be taken for a shadow clone by the next command.
+    let left_behind: Vec<_> = std::fs::read_dir(sb.cache())
+        .map(|entries| entries.map(|e| e.unwrap().path()).filter(|p| p.join(".git").exists()).collect())
+        .unwrap_or_default();
+    assert!(left_behind.is_empty(), "{left_behind:?}");
+}
+
+/// A board that synced fine until its remote went quiet, which is what a
+/// connection that died while the laptop slept looks like.
+#[test]
+fn a_board_whose_remote_went_quiet_still_works_offline() {
+    let sb = Sandbox::new();
+    let (_remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+    assert_ok(&sb.kando(&work, &["add", "from a better day"]), "add");
+
+    // Point the repository and its shadow clone at a remote that takes the
+    // connection and then says nothing. The shadow is found by a name made
+    // from the address, so it is renamed to match.
+    let url = silent_remote();
+    let shadow = sb.shadow();
+    let moved = shadow.with_file_name(kando_core::board::sync::shadow_dir_for(&url).file_name().unwrap());
+    std::fs::rename(&shadow, &moved).unwrap();
+    sb.git(&moved, &["remote", "set-url", "origin", &url]);
+    sb.git(&work, &["remote", "set-url", "origin", &url]);
+
+    let started = std::time::Instant::now();
+    let run = |args: &[&str]| sb.kando_with_network_timeout(&work, "0.5", args);
+
+    let out = run(&["list"]);
+    assert_ok(&out, "list");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("from a better day"));
+
+    let out = run(&["add", "while the remote is quiet"]);
+    assert_ok(&out, "add");
+    assert!(moved.join(".kando/columns/backlog/2.md").exists());
+    assert!(sb.git(&moved, &["log", "--format=%s", "-1"]).contains("while the remote is quiet"));
+
+    let out = run(&["sync"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("Could not reach remote (offline)."), "{said}");
+    assert!(said.contains("gave up waiting for the remote after 0.5 seconds (see KANDO_NETWORK_TIMEOUT)"), "{said}");
+    assert!(said.contains("Changes are saved locally"), "{said}");
+
+    let out = run(&["--json", "doctor"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let reachable = report
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "remote_reachable")
+        .unwrap_or_else(|| panic!("no remote check in {report}"));
+    assert_eq!(reachable["passed"], false, "{report}");
+
+    // The four commands together finish in time, though each of them had to
+    // give up on the remote once.
+    assert!(started.elapsed() < QUICKLY, "the four commands took {:?}", started.elapsed());
 }

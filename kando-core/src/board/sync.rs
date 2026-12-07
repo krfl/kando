@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct SyncState {
@@ -16,6 +18,15 @@ pub struct SyncState {
     pub online: bool,
     /// Last error message from a git operation, shown in the status bar.
     pub last_error: Option<String>,
+    /// How long a command that talks to the remote may go without a word
+    /// from it. `None` means as long as it takes. See [`network_limit`].
+    pub network_limit: Option<Duration>,
+    /// The same for a push. The TUI sets a shorter one, see
+    /// [`limit_for_saves`].
+    pub push_limit: Option<Duration>,
+    /// When a command last gave up on the remote. The remote is left alone
+    /// for a while after that.
+    pub gave_up_at: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +68,18 @@ pub enum SyncError {
 }
 
 const CONFLICT_MESSAGE: &str = "Local and remote changes to the board conflict. Nothing was merged.";
+
+/// How long kando waits for a remote that says nothing, unless
+/// `KANDO_NETWORK_TIMEOUT` says otherwise.
+const DEFAULT_NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After giving up on the remote, how long until it is tried again. Without
+/// this every save in the TUI would sit out the full wait for as long as the
+/// remote stays silent.
+const RETRY_REMOTE_AFTER: Duration = Duration::from_secs(60);
+
+/// The longest wait `KANDO_NETWORK_TIMEOUT` can ask for, one day in seconds.
+const LONGEST_NETWORK_TIMEOUT: f64 = 86_400.0;
 
 /// Commit message for local edits committed in the shadow before a pull.
 const LOCAL_CHANGES_MESSAGE: &str = "Local changes";
@@ -101,6 +124,193 @@ pub fn set_interactive(interactive: bool) {
 
 fn is_interactive() -> bool {
     INTERACTIVE.load(Ordering::Relaxed)
+}
+
+/// How long to wait for a remote that says nothing: `KANDO_NETWORK_TIMEOUT`
+/// in seconds, or ten seconds when it is not set. `None` means as long as it
+/// takes, which is what a setting of `0` asks for.
+pub fn network_timeout() -> Option<Duration> {
+    network_timeout_from(env::var_os("KANDO_NETWORK_TIMEOUT")).unwrap_or(Some(DEFAULT_NETWORK_TIMEOUT))
+}
+
+/// What is wrong with `KANDO_NETWORK_TIMEOUT`, or `None` when it is fine.
+pub fn network_timeout_problem() -> Option<String> {
+    network_timeout_from(env::var_os("KANDO_NETWORK_TIMEOUT")).err()
+}
+
+fn network_timeout_from(setting: Option<OsString>) -> Result<Option<Duration>, String> {
+    let Some(setting) = setting.filter(|value| !value.is_empty()) else {
+        return Ok(Some(DEFAULT_NETWORK_TIMEOUT));
+    };
+    let seconds = setting.to_str().and_then(|text| text.trim().parse::<f64>().ok());
+    match seconds {
+        Some(seconds) if (0.0..=LONGEST_NETWORK_TIMEOUT).contains(&seconds) => {
+            Ok((seconds > 0.0).then(|| Duration::from_secs_f64(seconds)))
+        }
+        _ => Err(format!(
+            "KANDO_NETWORK_TIMEOUT must be a number of seconds from 0 to {LONGEST_NETWORK_TIMEOUT}, got \"{}\"",
+            setting.to_string_lossy()
+        )),
+    }
+}
+
+/// How many times [`network_timeout`] a command waits when a person runs it
+/// at a terminal: thirty seconds for the usual ten.
+const AT_A_TERMINAL: u32 = 3;
+
+/// The part of [`network_timeout`] that a save in the TUI waits: three
+/// seconds of the usual ten.
+const FOR_A_SAVE: f64 = 0.3;
+
+/// The limit for a git command started right now: [`network_timeout`], or
+/// three times that when a person runs the command at a terminal.
+///
+/// git and ssh may ask for a passphrase or a password there. They ask on the
+/// terminal, where kando cannot see it, so someone typing looks just like a
+/// remote that says nothing. A person needs more time than a remote does.
+/// That can only happen when prompts are allowed and there is a terminal to
+/// ask on.
+/// The TUI allows no prompts, and when stdin is not a terminal there is
+/// nobody to answer one.
+pub fn network_limit() -> Option<Duration> {
+    network_limit_when(is_interactive() && std::io::stdin().is_terminal(), network_timeout())
+}
+
+fn network_limit_when(may_prompt: bool, timeout: Option<Duration>) -> Option<Duration> {
+    timeout.map(|timeout| if may_prompt { timeout * AT_A_TERMINAL } else { timeout })
+}
+
+/// The limit for the push that follows a save in the TUI, made from the limit
+/// for everything else. The screen stands still until that push is done, so
+/// it gets much less time. A push that is given up on loses nothing: the
+/// change is committed and goes out with the next push that gets through.
+pub fn limit_for_saves(limit: Option<Duration>) -> Option<Duration> {
+    limit.map(|limit| limit.mul_f64(FOR_A_SAVE))
+}
+
+/// Run a git command that talks to the remote.
+///
+/// With a limit, the command is stopped once it has printed nothing for that
+/// long, and the error is of kind `TimedOut`. Most git commands print nothing
+/// until they are done, so for them the limit is on the whole run. A clone
+/// with `--progress` keeps printing while data arrives, so a big one that is
+/// still moving is left alone.
+pub fn run_network_git(cmd: &mut Command, limit: Option<Duration>) -> std::io::Result<Output> {
+    if limit.is_none() {
+        return cmd.output();
+    }
+    run_watched(cmd, limit, false)
+}
+
+/// Run a command and watch what it prints. With `show`, what it writes to
+/// stderr is passed on to ours as it comes, so a person sees git's progress.
+fn run_watched(cmd: &mut Command, limit: Option<Duration>, show: bool) -> std::io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let heard = Arc::new(Mutex::new(Instant::now()));
+    let stdout = collect_output(child.stdout.take().expect("stdout is piped"), Arc::clone(&heard), false);
+    let stderr = collect_output(child.stderr.take().expect("stderr is piped"), Arc::clone(&heard), show);
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Output {
+                status,
+                stdout: stdout.join().unwrap_or_default(),
+                stderr: stderr.join().unwrap_or_default(),
+            });
+        }
+        let silent_for = heard.lock().map(|at| at.elapsed()).unwrap_or_default();
+        if let Some(limit) = limit.filter(|limit| silent_for >= *limit) {
+            // The readers are left behind on purpose. A helper that git
+            // started, ssh for one, may keep the pipes open long after git
+            // itself is gone.
+            stop(&mut child);
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, gave_up_message(limit)));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Read everything `from` has to say, noting the time whenever something
+/// arrives. With `show` it is also written to stderr right away.
+fn collect_output(
+    mut from: impl Read + Send + 'static,
+    heard: Arc<Mutex<Instant>>,
+    show: bool,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    all.extend_from_slice(&buf[..n]);
+                    if show {
+                        let mut ours = std::io::stderr();
+                        let _ = ours.write_all(&buf[..n]);
+                        let _ = ours.flush();
+                    }
+                    if let Ok(mut at) = heard.lock() {
+                        *at = Instant::now();
+                    }
+                }
+            }
+        }
+        all
+    })
+}
+
+/// Stop a git command that got no answer.
+fn stop(child: &mut Child) {
+    // Asked nicely first where that is possible. git then removes its lock
+    // files on the way out, which it cannot do when it is killed outright.
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+        if kill_process(Pid::from_child(child), Signal::TERM).is_ok() {
+            let give_up = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < give_up {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn gave_up_message(limit: Duration) -> String {
+    let seconds = limit.as_secs_f64();
+    let unit = if seconds == 1.0 { "second" } else { "seconds" };
+    format!("gave up waiting for the remote after {seconds} {unit} (see KANDO_NETWORK_TIMEOUT)")
+}
+
+fn gave_up(result: &std::io::Result<Output>) -> bool {
+    matches!(result, Err(e) if e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// True shortly after a command gave up on the remote. See `RETRY_REMOTE_AFTER`.
+fn remote_is_left_alone(state: &SyncState) -> bool {
+    state.gave_up_at.is_some_and(|at| at.elapsed() < RETRY_REMOTE_AFTER)
+}
+
+/// ssh options that make a dead connection show itself in about as long as
+/// the network timeout. Pulls and pushes get them at a terminal too, where
+/// the limit is longer. Without them a shared connection that died while the
+/// computer slept would hang every command that tries to use it.
+fn ssh_timeout_options(timeout: Option<Duration>) -> String {
+    let Some(timeout) = timeout else {
+        return String::new();
+    };
+    let seconds = timeout.as_secs_f64().ceil().max(1.0) as u64;
+    let alive_every = seconds.div_ceil(2);
+    format!(" -o ConnectTimeout={seconds} -o ServerAliveInterval={alive_every} -o ServerAliveCountMax=2")
 }
 
 /// Check if a path is inside a git repository.
@@ -161,7 +371,10 @@ fn git_base_with(interactive: bool) -> Command {
     }
     if !interactive {
         cmd.env("GIT_TERMINAL_PROMPT", "0");
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        cmd.env(
+            "GIT_SSH_COMMAND",
+            format!("ssh -o BatchMode=yes{}", ssh_timeout_options(network_timeout())),
+        );
     }
     cmd
 }
@@ -186,6 +399,7 @@ fn git_cmd_with(shadow_path: &Path, interactive: bool) -> Command {
     if !interactive {
         ssh_cmd.push_str(" -o BatchMode=yes");
     }
+    ssh_cmd.push_str(&ssh_timeout_options(network_timeout()));
     cmd.env("GIT_SSH_COMMAND", ssh_cmd);
 
     cmd
@@ -347,6 +561,7 @@ pub fn init_shadow_for_gitsync(project_root: &Path, branch: &str) -> Result<Sync
 /// Callers must have validated `branch`.
 fn open_shadow(remote_url: &str, branch: &str) -> Result<SyncState, SyncError> {
     let shadow_path = shadow_dir_for(remote_url);
+    let network_limit = network_limit();
 
     let ssh_warning = if check_ssh_agent(remote_url) {
         Some("No ssh-agent keys found. Run `ssh-add` to avoid passphrase prompts.".to_string())
@@ -371,7 +586,7 @@ fn open_shadow(remote_url: &str, branch: &str) -> Result<SyncState, SyncError> {
         if shadow_remote != remote_url {
             // Remote changed, re-clone
             std::fs::remove_dir_all(&shadow_path)?;
-            clone_shadow(remote_url, &shadow_path, branch)?;
+            clone_shadow(remote_url, &shadow_path, branch, network_limit)?;
         } else {
             // Ensure we're on the right branch and tracking remote
             let _ = git_cmd(&shadow_path)
@@ -382,7 +597,7 @@ fn open_shadow(remote_url: &str, branch: &str) -> Result<SyncState, SyncError> {
                 .output();
         }
     } else {
-        clone_shadow(remote_url, &shadow_path, branch)?;
+        clone_shadow(remote_url, &shadow_path, branch, network_limit)?;
     }
 
     ensure_activity_log_union_merge(&shadow_path)?;
@@ -392,14 +607,21 @@ fn open_shadow(remote_url: &str, branch: &str) -> Result<SyncState, SyncError> {
         branch: branch.to_string(),
         online: true,
         last_error: ssh_warning,
+        network_limit,
+        push_limit: network_limit,
+        gave_up_at: None,
     })
 }
 
 /// Build the clone command. `--` keeps a URL or path that starts with `-`
-/// from being read as an option.
-fn clone_command(remote_url: &str, shadow_path: &Path, branch: Option<&str>) -> Command {
+/// from being read as an option. With `progress` the clone reports how far
+/// it is, which is what tells a slow clone from a silent remote.
+fn clone_command(remote_url: &str, shadow_path: &Path, branch: Option<&str>, progress: bool) -> Command {
     let mut cmd = git_base();
     cmd.arg("clone");
+    if progress {
+        cmd.arg("--progress");
+    }
     if let Some(branch) = branch {
         cmd.args(["--branch", branch, "--single-branch"]);
     }
@@ -407,23 +629,84 @@ fn clone_command(remote_url: &str, shadow_path: &Path, branch: Option<&str>) -> 
     cmd
 }
 
-fn clone_shadow(remote_url: &str, shadow_path: &Path, branch: &str) -> Result<(), SyncError> {
+/// Run a clone of `branch` alone, or of the whole repository when none is
+/// given. It reports progress,
+/// so that only a clone that has stopped moving counts as silent. With `show`
+/// the person at the terminal gets to see that progress.
+fn run_clone(
+    remote_url: &str,
+    shadow_path: &Path,
+    branch: Option<&str>,
+    limit: Option<Duration>,
+    show: bool,
+) -> Result<Output, SyncError> {
+    let mut cmd = clone_command(remote_url, shadow_path, branch, true);
+    run_watched(&mut cmd, limit, show).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            // Whatever was cloned so far is no use, and a later run must not
+            // take it for a finished clone.
+            let _ = std::fs::remove_dir_all(shadow_path);
+            SyncError::GitFailed(format!("git clone failed: {e}"))
+        } else {
+            SyncError::Io(e)
+        }
+    })
+}
+
+/// What git wrote on stderr, without the progress report.
+fn without_progress(stderr: &[u8]) -> String {
+    const PROGRESS: [&str; 7] = [
+        "Enumerating objects",
+        "Counting objects",
+        "Compressing objects",
+        "Receiving objects",
+        "Resolving deltas",
+        "Updating files",
+        "Total ",
+    ];
+    String::from_utf8_lossy(stderr)
+        .lines()
+        // A progress line is redrawn in place. Its last state is what counts.
+        .map(|line| line.rsplit('\r').find(|part| !part.trim().is_empty()).unwrap_or(""))
+        .filter(|line| {
+            let said = line.trim_start().trim_start_matches("remote:").trim_start();
+            !PROGRESS.iter().any(|start| said.starts_with(start))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clone_shadow(
+    remote_url: &str,
+    shadow_path: &Path,
+    branch: &str,
+    limit: Option<Duration>,
+) -> Result<(), SyncError> {
     std::fs::create_dir_all(shadow_path)?;
 
-    // Try to clone with the specific branch
-    let output = clone_command(remote_url, shadow_path, Some(branch)).output()?;
+    // A first clone can take a while. Someone at a terminal gets to see that
+    // it is under way. The TUI has the screen to itself and shows its own
+    // notice.
+    let show = is_interactive() && std::io::stderr().is_terminal();
+    if show {
+        eprintln!("Getting the board from the remote for the first time...");
+    }
+
+    // Try to clone with the specific branch. This one is usually small and quick,
+    // and when the branch is not there yet git calls that fatal, which is
+    // not something to show anyone.
+    let output = run_clone(remote_url, shadow_path, Some(branch), limit, false)?;
 
     if !output.status.success() {
-        // Branch might not exist yet; clone default and create branch
+        // Branch might not exist yet; clone default and create branch. That
+        // is the whole repository and can be big, so its progress is shown.
         let _ = std::fs::remove_dir_all(shadow_path);
         std::fs::create_dir_all(shadow_path)?;
 
-        let output = clone_command(remote_url, shadow_path, None).output()?;
+        let output = run_clone(remote_url, shadow_path, None, limit, show)?;
 
         if !output.status.success() {
-            return Err(SyncError::GitFailed(
-                String::from_utf8_lossy(&output.stderr).to_string(),
-            ));
+            return Err(SyncError::GitFailed(without_progress(&output.stderr)));
         }
 
         // Create and checkout the branch
@@ -550,9 +833,24 @@ fn mark_synced(shadow_path: &Path, kando_dir: &Path) {
 /// be copied out of it. It is false for every failure and for the
 /// "no tracking information" fallback.
 fn pull_in_shadow(state: &mut SyncState) -> (SyncStatus, bool) {
-    let output = git_cmd(&state.shadow_path)
-        .args(["pull", "--rebase", "--autostash"])
-        .output();
+    if remote_is_left_alone(state) {
+        state.online = false;
+        return (SyncStatus::Offline, false);
+    }
+
+    let output = run_network_git(
+        git_cmd(&state.shadow_path).args(["pull", "--rebase", "--autostash"]),
+        state.network_limit,
+    );
+    if gave_up(&output) {
+        state.gave_up_at = Some(Instant::now());
+        // The pull is nearly always stopped while it waits for the remote,
+        // before the rebase starts. If it got further, clear the rebase it
+        // left behind.
+        let _ = abort_rebase_if_in_progress(&state.shadow_path);
+    } else {
+        state.gave_up_at = None;
+    }
 
     match output {
         Ok(out) if out.status.success() => {
@@ -677,10 +975,19 @@ fn push_if_ahead(state: &mut SyncState) -> PushOutcome {
         return PushOutcome::NothingToPush;
     }
 
+    // The remote said nothing a moment ago. Asking again right away would
+    // only mean another wait, and `last_error` already says what happened.
+    if remote_is_left_alone(state) {
+        state.online = false;
+        return PushOutcome::Failed;
+    }
+
     // -u so a branch created here gets an upstream for later pulls.
-    let push = git_cmd(&state.shadow_path)
-        .args(["push", "-u", "origin", &state.branch])
-        .output();
+    let push = run_network_git(
+        git_cmd(&state.shadow_path).args(["push", "-u", "origin", &state.branch]),
+        state.push_limit,
+    );
+    state.gave_up_at = gave_up(&push).then(Instant::now);
     match command_error(push, "git push") {
         None => {
             state.online = true;
@@ -692,6 +999,13 @@ fn push_if_ahead(state: &mut SyncState) -> PushOutcome {
             PushOutcome::Failed
         }
     }
+}
+
+/// Push commits that are still waiting, if there are any. A push that failed
+/// or was given up on leaves its commit behind, and nothing else sends it
+/// until the next change to the board.
+pub fn push_pending(state: &mut SyncState) -> PushOutcome {
+    push_if_ahead(state)
 }
 
 /// Pull latest changes from remote into shadow, then copy .kando/ to working dir.
@@ -1148,10 +1462,21 @@ mod tests {
 
         let base = git_base_with(false);
         assert_eq!(env_of(&base, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
-        assert_eq!(
-            env_of(&base, "GIT_SSH_COMMAND"),
-            Some(Some("ssh -o BatchMode=yes".into()))
-        );
+        let ssh = env_of(&base, "GIT_SSH_COMMAND").flatten().unwrap();
+        assert!(ssh.starts_with("ssh -o BatchMode=yes"), "{ssh}");
+    }
+
+    #[test]
+    fn the_ssh_command_kando_sets_carries_the_timeout_options() {
+        let options = ssh_timeout_options(network_timeout());
+        for cmd in [
+            git_cmd_with(Path::new("/tmp/kando-test-shadow"), true),
+            git_cmd_with(Path::new("/tmp/kando-test-shadow"), false),
+            git_base_with(false),
+        ] {
+            let ssh = env_of(&cmd, "GIT_SSH_COMMAND").flatten().unwrap();
+            assert!(ssh.ends_with(&options), "{ssh}");
+        }
     }
 
     #[test]
@@ -1166,16 +1491,16 @@ mod tests {
 
     #[test]
     fn clone_puts_a_separator_before_url_and_path() {
-        let cmd = clone_command("--upload-pack=touch pwned", Path::new("/tmp/shadow"), Some("kando"));
+        let cmd = clone_command("--upload-pack=touch pwned", Path::new("/tmp/shadow"), Some("kando"), false);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(
             args,
             ["clone", "--branch", "kando", "--single-branch", "--", "--upload-pack=touch pwned", "/tmp/shadow"]
         );
 
-        let cmd = clone_command("-u", Path::new("/tmp/shadow"), None);
+        let cmd = clone_command("-u", Path::new("/tmp/shadow"), None, true);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, ["clone", "--", "-u", "/tmp/shadow"]);
+        assert_eq!(args, ["clone", "--progress", "--", "-u", "/tmp/shadow"]);
     }
 
     #[test]
@@ -1395,5 +1720,173 @@ mod tests {
         copy_dir_contents(&src, &dst).unwrap();
 
         assert!(!dst.join("leftover.txt").exists(), "leftover should be cleaned");
+    }
+
+    // -----------------------------------------------------------------------
+    // network timeout tests
+    // -----------------------------------------------------------------------
+
+    const SHORT_LIMIT: Duration = Duration::from_millis(300);
+    /// Long enough that only a command nobody stopped takes this long.
+    const FAR_TOO_LONG: Duration = Duration::from_secs(15);
+
+    /// The address of a remote that takes a connection and then says nothing.
+    /// After twenty seconds it hangs up, so a command nobody stopped fails
+    /// its test instead of hanging it.
+    fn silent_remote() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("git://127.0.0.1:{}/board.git", listener.local_addr().unwrap().port());
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let hang_up = Instant::now() + Duration::from_secs(20);
+            let mut held = Vec::new();
+            while Instant::now() < hang_up {
+                match listener.accept() {
+                    Ok((connection, _)) => held.push(connection),
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        url
+    }
+
+    fn setting(value: &str) -> Option<OsString> {
+        Some(OsString::from(value))
+    }
+
+    #[test]
+    fn the_network_timeout_is_ten_seconds_unless_set() {
+        assert_eq!(network_timeout_from(None), Ok(Some(Duration::from_secs(10))));
+        assert_eq!(network_timeout_from(setting("")), Ok(Some(Duration::from_secs(10))));
+        assert_eq!(network_timeout_from(setting("30")), Ok(Some(Duration::from_secs(30))));
+        assert_eq!(network_timeout_from(setting(" 2.5 ")), Ok(Some(Duration::from_millis(2500))));
+    }
+
+    #[test]
+    fn a_network_timeout_of_zero_means_no_limit() {
+        assert_eq!(network_timeout_from(setting("0")), Ok(None));
+        assert_eq!(network_timeout_from(setting("0.0")), Ok(None));
+    }
+
+    #[test]
+    fn a_network_timeout_that_is_not_a_sensible_number_is_a_problem() {
+        for value in ["soon", "-1", "10s", "NaN", "inf", "1e9"] {
+            let problem = network_timeout_from(setting(value)).unwrap_err();
+            assert!(problem.starts_with("KANDO_NETWORK_TIMEOUT must be a number of seconds"), "{problem}");
+            assert!(problem.ends_with(&format!("got \"{value}\"")), "{problem}");
+        }
+    }
+
+    #[test]
+    fn a_person_at_a_terminal_gets_three_times_as_long() {
+        let ten = Some(Duration::from_secs(10));
+        assert_eq!(network_limit_when(true, ten), Some(Duration::from_secs(30)));
+        assert_eq!(network_limit_when(false, ten), ten);
+        for may_prompt in [true, false] {
+            assert_eq!(network_limit_when(may_prompt, None), None, "no limit stays no limit");
+        }
+    }
+
+    #[test]
+    fn a_save_in_the_tui_waits_three_seconds_of_the_usual_ten() {
+        assert_eq!(limit_for_saves(Some(Duration::from_secs(10))), Some(Duration::from_secs(3)));
+        assert_eq!(limit_for_saves(Some(Duration::from_secs(20))), Some(Duration::from_secs(6)));
+        assert_eq!(limit_for_saves(None), None);
+    }
+
+    #[test]
+    fn ssh_is_told_to_give_up_in_about_the_same_time() {
+        assert_eq!(
+            ssh_timeout_options(Some(Duration::from_secs(10))),
+            " -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2"
+        );
+        assert_eq!(
+            ssh_timeout_options(Some(Duration::from_millis(500))),
+            " -o ConnectTimeout=1 -o ServerAliveInterval=1 -o ServerAliveCountMax=2"
+        );
+        assert_eq!(ssh_timeout_options(None), "");
+    }
+
+    #[test]
+    fn a_command_that_gets_no_answer_is_stopped() {
+        let url = silent_remote();
+        let started = Instant::now();
+        let result = run_network_git(git_base().args(["ls-remote", &url]), Some(SHORT_LIMIT));
+
+        let error = result.expect_err("the command was left to run");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            "gave up waiting for the remote after 0.3 seconds (see KANDO_NETWORK_TIMEOUT)"
+        );
+        assert!(started.elapsed() >= SHORT_LIMIT, "stopped after {:?}", started.elapsed());
+        assert!(started.elapsed() < FAR_TOO_LONG, "stopped after {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_message_counts_one_second_and_not_one_seconds() {
+        assert!(gave_up_message(Duration::from_secs(1)).starts_with("gave up waiting for the remote after 1 second "));
+        assert!(gave_up_message(Duration::from_secs(10)).starts_with("gave up waiting for the remote after 10 seconds "));
+    }
+
+    #[test]
+    fn a_command_that_answers_in_time_gives_its_output_as_before() {
+        for limit in [None, Some(FAR_TOO_LONG)] {
+            let out = run_network_git(git_base().arg("--version"), limit).unwrap();
+            assert!(out.status.success());
+            assert!(String::from_utf8_lossy(&out.stdout).starts_with("git version"), "{limit:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_fails_in_time_still_says_why() {
+        let out = run_network_git(git_base().args(["ls-remote", "/no/such/repository"]), Some(FAR_TOO_LONG)).unwrap();
+        assert!(!out.status.success());
+        assert!(!out.stderr.is_empty());
+    }
+
+    /// Ten lines, one every tenth of a second, with a limit of three tenths.
+    /// The whole run takes longer than the limit, but it is never silent for
+    /// that long.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_keeps_talking_is_left_alone() {
+        let mut talker = Command::new("sh");
+        talker.args(["-c", "for i in 1 2 3 4 5 6 7 8 9 10; do echo $i; sleep 0.1; done"]);
+        let out = run_network_git(&mut talker, Some(SHORT_LIMIT)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 10);
+    }
+
+    #[test]
+    fn a_clone_that_gets_no_answer_fails_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let shadow = dir.path().join("shadow");
+        let url = silent_remote();
+
+        let started = Instant::now();
+        let error = clone_shadow(&url, &shadow, "kando", Some(SHORT_LIMIT)).unwrap_err();
+        assert!(started.elapsed() < FAR_TOO_LONG, "gave up after {:?}", started.elapsed());
+        match error {
+            SyncError::GitFailed(message) => {
+                assert!(message.starts_with("git clone failed: gave up waiting for the remote"), "{message}");
+            }
+            other => panic!("expected a git failure, got {other:?}"),
+        }
+        assert!(!shadow.exists(), "half a clone was left behind");
+    }
+
+    #[test]
+    fn a_failed_clone_is_reported_without_its_progress_lines() {
+        let stderr = b"Cloning into '/tmp/shadow'...\n\
+            remote: Enumerating objects: 5, done.\x0d\
+            remote: Counting objects: 100% (5/5), done.\n\
+            Receiving objects:  50% (1/2)\x0dReceiving objects: 100% (2/2), done.\n\
+            remote: Repository not found.\n\
+            fatal: the remote end hung up unexpectedly\n";
+        assert_eq!(
+            without_progress(stderr),
+            "Cloning into '/tmp/shadow'...\nremote: Repository not found.\nfatal: the remote end hung up unexpectedly"
+        );
     }
 }

@@ -1142,6 +1142,11 @@ fn background_tick(
             if let Some(sync_state) = state.sync_state.as_mut() {
                 let status = ctx.sync_pull(sync_state);
                 let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(sync_state));
+                // The remote answered. Send what an earlier push could not,
+                // or it would wait for the next change to the board.
+                if matches!(status, sync::SyncStatus::Updated | sync::SyncStatus::AlreadyUpToDate) {
+                    sync::push_pending(sync_state);
+                }
                 if status == sync::SyncStatus::Updated {
                     state.notify("Synced from remote");
                     reload_board(board, state, kando_dir);
@@ -1158,6 +1163,28 @@ fn background_tick(
     // Pushes happen in process_action and auto-close; this is where a new
     // error from any of them gets shown.
     note_current_sync_error(state);
+    Ok(())
+}
+
+const SYNCING_NOTICE: &str = "Syncing with the remote...";
+
+/// Put one line in the middle of the screen. Starting up talks to the remote
+/// before there is a board to draw, and without this the screen stays blank
+/// for as long as that takes.
+fn show_notice<B: ratatui::backend::Backend>(terminal: &mut ratatui::Terminal<B>, text: &str) -> color_eyre::Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
+    terminal.draw(|frame| {
+        let area = frame.area();
+        let middle = ratatui::layout::Rect {
+            y: area.y + area.height / 2,
+            height: area.height.min(1),
+            ..area
+        };
+        let notice = ratatui::widgets::Paragraph::new(text).alignment(ratatui::layout::Alignment::Center);
+        frame.render_widget(notice, middle);
+    })?;
     Ok(())
 }
 
@@ -1183,8 +1210,10 @@ where
     let mut sync_init_error = None;
     let initial_sync_state = match &ctx.mode {
         kando_core::board::storage::BoardMode::GitSync { branch, .. } => {
+            show_notice(terminal, SYNCING_NOTICE)?;
             match sync::init_shadow_for_gitsync(&ctx.project_root, branch) {
                 Ok(mut ss) => {
+                    ss.push_limit = sync::limit_for_saves(ss.push_limit);
                     let init_hint = ss.last_error.clone();
                     let status = sync::pull_shadow(&mut ss);
                     Some((ss, status, init_hint))
@@ -1240,8 +1269,10 @@ where
     // For local boards with sync_branch, initialize sync the legacy way
     if !ctx.is_git_sync() {
         if let Some(ref branch) = board.sync_branch {
+            show_notice(terminal, SYNCING_NOTICE)?;
             match sync::init_shadow(kando_dir, branch) {
                 Ok(mut sync_state) => {
+                    sync_state.push_limit = sync::limit_for_saves(sync_state.push_limit);
                     let init_hint = sync_state.last_error.clone();
                     let status = sync::pull(&mut sync_state, kando_dir);
                     let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(&sync_state));
@@ -9320,6 +9351,9 @@ mod tests {
             branch: "kando".into(),
             online: false,
             last_error: Some(conflict.into()),
+            network_limit: None,
+            push_limit: None,
+            gave_up_at: None,
         });
         let start = Instant::now();
         // Sync is not due, so no git command runs.
@@ -9594,6 +9628,24 @@ mod tests {
         assert!(is_actionable_key(&key(KeyEventKind::Press)));
         assert!(is_actionable_key(&key(KeyEventKind::Repeat)));
         assert!(!is_actionable_key(&key(KeyEventKind::Release)));
+    }
+
+    #[test]
+    fn the_startup_notice_sits_in_the_middle_of_the_screen() {
+        let mut terminal = test_terminal();
+        show_notice(&mut terminal, SYNCING_NOTICE).unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let with_text: Vec<usize> = rows.iter().enumerate().filter(|(_, row)| !row.trim().is_empty()).map(|(y, _)| y).collect();
+        assert_eq!(with_text, [usize::from(area.height / 2)]);
+        let row = &rows[with_text[0]];
+        assert_eq!(row.trim(), SYNCING_NOTICE);
+        let before = row.len() - row.trim_start().len();
+        let after = row.len() - row.trim_end().len();
+        assert!(before.abs_diff(after) <= 1, "not centred: {before} before, {after} after");
     }
 
     // ── Sync errors are visible ──
@@ -10062,6 +10114,9 @@ mod tests {
             branch: "kando".into(),
             online: true,
             last_error: None,
+            network_limit: None,
+            push_limit: None,
+            gave_up_at: None,
         });
         let start = Instant::now();
         let mut timers = BackgroundTimers::new(start);
