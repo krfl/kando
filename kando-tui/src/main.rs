@@ -556,6 +556,10 @@ fn main() {
     // Install color_eyre for unexpected panics/errors (developer bugs).
     let _ = color_eyre::install();
     let cli = Cli::parse();
+    if let Some(problem) = kando_core::board::sync::cache_dir_problem() {
+        eprintln!("error: {problem}");
+        std::process::exit(1);
+    }
     let cwd = match env::current_dir() {
         Ok(d) => d,
         Err(e) => {

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -211,10 +211,43 @@ fn djb2(s: &str) -> u64 {
     hash
 }
 
-/// The folder that holds every shadow clone.
+/// The folder that holds every shadow clone: `KANDO_CACHE_DIR` when it is set
+/// to an absolute path, otherwise `.kando` in the system cache folder.
 pub(crate) fn cache_root() -> PathBuf {
-    let cache_dir = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-    cache_dir.join(".kando")
+    cache_root_from(env::var_os("KANDO_CACHE_DIR"), dirs::cache_dir())
+}
+
+/// Where the shadow clones live when `KANDO_CACHE_DIR` is not set. It can
+/// still hold clones from before the variable was set.
+pub(crate) fn default_cache_root() -> PathBuf {
+    cache_root_from(None, dirs::cache_dir())
+}
+
+/// A relative path would mean a different cache in every folder, so it is
+/// ignored here. The kando binary does not get this far with one. See
+/// [`cache_dir_problem`].
+fn cache_root_from(setting: Option<OsString>, system_cache: Option<PathBuf>) -> PathBuf {
+    match setting.map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => system_cache.unwrap_or_else(|| PathBuf::from("/tmp")).join(".kando"),
+    }
+}
+
+/// What is wrong with `KANDO_CACHE_DIR`, or `None` when it is fine.
+///
+/// Unset and empty both mean "use the default". Anything else has to be an
+/// absolute path. A value like `~/cache` gets here unchanged when it was
+/// quoted or came from a file, since only a shell expands the `~`.
+pub fn cache_dir_problem() -> Option<String> {
+    cache_dir_problem_from(env::var_os("KANDO_CACHE_DIR"))
+}
+
+fn cache_dir_problem_from(setting: Option<OsString>) -> Option<String> {
+    let dir = PathBuf::from(setting.filter(|value| !value.is_empty())?);
+    if dir.is_absolute() {
+        return None;
+    }
+    Some(format!("KANDO_CACHE_DIR must be an absolute path, got \"{}\"", dir.display()))
 }
 
 /// Compute a stable shadow path for a given repo based on its remote URL.
@@ -858,6 +891,62 @@ fn copy_dir_filtered(
 mod tests {
     use super::*;
     use std::fs;
+
+    // -----------------------------------------------------------------------
+    // cache_root tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cache_root_is_kando_cache_dir_when_set() {
+        let chosen = env::temp_dir().join("my-kando-cache");
+        let system = env::temp_dir().join("system-cache");
+        let root = cache_root_from(Some(chosen.clone().into_os_string()), Some(system));
+        assert_eq!(root, chosen);
+    }
+
+    #[test]
+    fn cache_root_defaults_to_the_system_cache_folder() {
+        let system = env::temp_dir().join("system-cache");
+        assert_eq!(cache_root_from(None, Some(system.clone())), system.join(".kando"));
+    }
+
+    #[test]
+    fn cache_dir_problem_is_none_when_unset_empty_or_absolute() {
+        let absolute = env::temp_dir().join("my-kando-cache").into_os_string();
+        for setting in [None, Some(OsString::new()), Some(absolute)] {
+            assert_eq!(cache_dir_problem_from(setting.clone()), None, "setting {setting:?}");
+        }
+    }
+
+    #[test]
+    fn cache_dir_problem_names_a_value_that_is_not_absolute() {
+        for setting in ["~/cache", "cache", "./cache", "../cache", "$HOME/cache"] {
+            let problem = cache_dir_problem_from(Some(OsString::from(setting)));
+            let expected = format!("KANDO_CACHE_DIR must be an absolute path, got \"{setting}\"");
+            assert_eq!(problem, Some(expected));
+        }
+    }
+
+    /// On Windows an absolute path starts with a drive or a server.
+    #[cfg(windows)]
+    #[test]
+    fn cache_dir_problem_goes_by_what_windows_calls_absolute() {
+        for setting in [r"C:\cache", "C:/cache", r"\\server\share\cache"] {
+            assert_eq!(cache_dir_problem_from(Some(OsString::from(setting))), None, "setting {setting:?}");
+        }
+        for setting in [r"\cache", "/cache", "C:cache", r"~\cache", r"%LOCALAPPDATA%\cache"] {
+            assert!(cache_dir_problem_from(Some(OsString::from(setting))).is_some(), "setting {setting:?}");
+        }
+    }
+
+    #[test]
+    fn cache_root_ignores_an_empty_or_relative_setting() {
+        let system = env::temp_dir().join("system-cache");
+        for setting in ["", "cache", "./cache", "../cache"] {
+            let root = cache_root_from(Some(OsString::from(setting)), Some(system.clone()));
+            assert_eq!(root, system.join(".kando"), "setting {setting:?}");
+        }
+    }
 
     // -----------------------------------------------------------------------
     // find_git_root tests
