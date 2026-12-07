@@ -211,11 +211,16 @@ fn djb2(s: &str) -> u64 {
     hash
 }
 
+/// The folder that holds every shadow clone.
+pub(crate) fn cache_root() -> PathBuf {
+    let cache_dir = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+    cache_dir.join(".kando")
+}
+
 /// Compute a stable shadow path for a given repo based on its remote URL.
 pub fn shadow_dir_for(remote_url: &str) -> PathBuf {
-    let cache_dir = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
     let hash = djb2(remote_url);
-    cache_dir.join(".kando").join(format!("{hash:016x}"))
+    cache_root().join(format!("{hash:016x}"))
 }
 
 /// Reject branch names git would read as an option or refuse as a ref.

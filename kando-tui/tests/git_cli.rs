@@ -227,3 +227,21 @@ fn sync_exits_non_zero_on_a_conflict() {
     assert!(!shadow.join(".git/rebase-merge").exists());
     assert!(std::fs::read_to_string(&ours).unwrap().contains("ours"));
 }
+
+#[test]
+fn a_folder_next_to_the_cache_has_no_board() {
+    let sandbox = Sandbox::new();
+    let (_remote, work) = sandbox.remote_and_work();
+    assert_ok(&sandbox.kando(&work, &["init", "--git"]), "init --git");
+
+    // <cache>/.kando/<hash> is the shadow, so two levels up is the folder the
+    // cache sits in.
+    let shadow = sandbox.shadow();
+    let project = shadow.parent().unwrap().parent().unwrap().join("project");
+    std::fs::create_dir(&project).unwrap();
+
+    let out = sandbox.kando(&project, &["list"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "list should fail without a board");
+    assert!(stderr.contains("no kando board found"), "stderr: {stderr}");
+}

@@ -97,10 +97,22 @@ fn validate_slug(slug: &str) -> Result<(), StorageError> {
 
 /// Find the .kando directory by walking up from `start`.
 pub fn find_kando_dir(start: &Path) -> Result<PathBuf, StorageError> {
+    find_kando_dir_outside(start, &crate::board::sync::cache_root())
+}
+
+/// Like `find_kando_dir`, but skips `cache_root`. The folder kando keeps
+/// its shadow clones in is also named `.kando`, so kando would take it for
+/// a board in any folder under its parent.
+fn find_kando_dir_outside(start: &Path, cache_root: &Path) -> Result<PathBuf, StorageError> {
+    let cache_root = fs::canonicalize(cache_root).ok();
+    let is_cache_root = |candidate: &Path| match &cache_root {
+        Some(root) => fs::canonicalize(candidate).is_ok_and(|c| &c == root),
+        None => false,
+    };
     let mut dir = start.to_path_buf();
     loop {
         let candidate = dir.join(".kando");
-        if candidate.is_dir() {
+        if candidate.is_dir() && !is_cache_root(&candidate) {
             return Ok(candidate);
         }
         if !dir.pop() {
@@ -1480,6 +1492,64 @@ mod tests {
 
         let found = find_kando_dir(&nested).unwrap();
         assert_eq!(found, dir.path().join(".kando"));
+    }
+
+    /// A cache folder laid out the way kando's is: `<cache>/.kando/<hash>`.
+    fn cache_with_a_shadow(parent: &Path) -> (PathBuf, PathBuf) {
+        let cache_root = parent.join("cache").join(".kando");
+        let shadow = cache_root.join("0123456789abcdef");
+        fs::create_dir_all(&shadow).unwrap();
+        (cache_root, shadow)
+    }
+
+    #[test]
+    fn the_cache_folder_is_not_taken_for_a_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache_root, _) = cache_with_a_shadow(dir.path());
+        let project = dir.path().join("cache/project/src");
+        fs::create_dir_all(&project).unwrap();
+
+        let found = find_kando_dir_outside(&project, &cache_root);
+        assert!(matches!(found, Err(StorageError::NotFound(_))), "found {found:?}");
+    }
+
+    #[test]
+    fn the_cache_folder_is_skipped_when_reached_by_another_path() {
+        // The cache root is canonical here and the project path is not. They
+        // differ on macOS, where /var is a symlink, and on Windows, where the
+        // canonical path starts with \\?\. On Linux they are usually the same.
+        let dir = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(dir.path()).unwrap();
+        let (cache_root, _) = cache_with_a_shadow(&real);
+        let project = dir.path().join("cache/project");
+        fs::create_dir_all(&project).unwrap();
+
+        let found = find_kando_dir_outside(&project, &cache_root);
+        assert!(matches!(found, Err(StorageError::NotFound(_))), "found {found:?}");
+    }
+
+    #[test]
+    fn a_board_above_the_cache_folder_is_still_found() {
+        let dir = tempfile::tempdir().unwrap();
+        init_board(dir.path(), "Test", None).unwrap();
+        let (cache_root, _) = cache_with_a_shadow(dir.path());
+        let project = dir.path().join("cache/project");
+        fs::create_dir_all(&project).unwrap();
+
+        let found = find_kando_dir_outside(&project, &cache_root).unwrap();
+        assert_eq!(found, dir.path().join(".kando"));
+    }
+
+    #[test]
+    fn a_board_inside_a_shadow_clone_is_still_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache_root, shadow) = cache_with_a_shadow(dir.path());
+        init_board(&shadow, "Test", None).unwrap();
+        let nested = shadow.join("src");
+        fs::create_dir_all(&nested).unwrap();
+
+        let found = find_kando_dir_outside(&nested, &cache_root).unwrap();
+        assert_eq!(found, shadow.join(".kando"));
     }
 
     // -----------------------------------------------------------------------
