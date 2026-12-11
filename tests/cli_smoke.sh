@@ -70,7 +70,7 @@ assert_json_valid() {
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "Building kando..."
-cargo build --quiet --manifest-path "$REPO_ROOT/Cargo.toml" -p kando-tui
+cargo build --quiet --manifest-path "$REPO_ROOT/Cargo.toml"
 KANDO="$REPO_ROOT/target/debug/kando"
 
 TMPDIR=$(mktemp -d)

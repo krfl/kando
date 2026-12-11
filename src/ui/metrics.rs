@@ -6,8 +6,8 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::theme::Theme;
-use kando_core::board::metrics::compute_metrics;
-use kando_core::board::Board;
+use kando::board::metrics::compute_metrics;
+use kando::board::Board;
 
 pub fn render_metrics(f: &mut Frame, area: Rect, board: &Board, scroll: &mut u16, _now: DateTime<Utc>, kando_dir: &std::path::Path) {
     let panel_area = super::overlay_rect(area);

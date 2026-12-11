@@ -439,10 +439,10 @@ fn commands_on_a_synced_board_wait_for_it_reads_included() {
     assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
 
     let shadow_root = sb.shadow();
-    let ctx = kando_core::BoardContext {
+    let ctx = kando::BoardContext {
         kando_dir: shadow_root.join(".kando"),
         project_root: work.clone(),
-        mode: kando_core::BoardMode::GitSync { shadow_root, branch: "kando".into() },
+        mode: kando::BoardMode::GitSync { shadow_root, branch: "kando".into() },
     };
     let held = ctx.lock(std::time::Duration::ZERO).unwrap();
     let mut waiting: Vec<Waiting> = [vec!["add", "patient"], vec!["list"], vec!["sync"], vec!["init", "--git"]]
@@ -469,10 +469,10 @@ fn sync_and_migrate_wait_for_a_local_board() {
     assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
     assert_ok(&sb.kando(&work, &["init", "--git"]), "enable sync");
     assert_ok(&sb.kando(&work, &["add", "one"]), "add");
-    let ctx = kando_core::BoardContext {
+    let ctx = kando::BoardContext {
         kando_dir: work.join(".kando"),
         project_root: work.clone(),
-        mode: kando_core::BoardMode::Local,
+        mode: kando::BoardMode::Local,
     };
 
     for args in [vec!["init", "--git"], vec!["sync"], vec!["migrate"]] {
@@ -699,7 +699,7 @@ fn a_board_whose_remote_went_quiet_still_works_offline() {
     // from the address, so it is renamed to match.
     let url = silent_remote();
     let shadow = sb.shadow();
-    let moved = shadow.with_file_name(kando_core::board::sync::shadow_dir_for(&url).file_name().unwrap());
+    let moved = shadow.with_file_name(kando::board::sync::shadow_dir_for(&url).file_name().unwrap());
     std::fs::rename(&shadow, &moved).unwrap();
     sb.git(&moved, &["remote", "set-url", "origin", &url]);
     sb.git(&work, &["remote", "set-url", "origin", &url]);

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use kando_core::{BoardContext, BoardMode};
+use kando::{BoardContext, BoardMode};
 
 /// A command stuck behind the lock gives up after a minute. Nothing here
 /// should take anywhere near that long, so half a minute counts as stuck.

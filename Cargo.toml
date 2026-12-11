@@ -1,18 +1,35 @@
-[workspace]
-members = ["kando-core", "kando-tui"]
-resolver = "2"
-
-[workspace.package]
+[package]
+name = "kando"
+description = "A keyboard-first Kanban board for your terminal"
+version = "2.0.0-dev"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/krfl/kando"
 rust-version = "1.86"
+keywords = ["kanban", "tui", "terminal", "productivity", "cli"]
+categories = ["command-line-utilities"]
+readme = "README.md"
+exclude = ["/.github", "/flake.nix", "/flake.lock", "/screenshot.png", "/screenshot_compact.png"]
 
-[workspace.dependencies]
-kando-core = { path = "kando-core", version = "1.2.2" }
+[dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+color-eyre = "0.6"
+crossterm = "0.29"
+dirs = "6"
+fs4 = "1.1.1"
 fuzzy-matcher = "0.3"
+ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror = "2"
 toml = "1"
+unicode-normalization = "0.1.25"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
 tempfile = "3"
