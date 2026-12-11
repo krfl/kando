@@ -587,6 +587,7 @@ fn main() {
     };
 
     let json = cli.json;
+    let _ = NAMED_CARD_ID.set(cli.command.as_ref().and_then(card_id_named_by).map(str::to_string));
 
     let result = match cli.command {
         Some(Command::Init { name, git }) => {
@@ -893,11 +894,50 @@ fn resolve_and_sync(
         BoardMode::GitSync { branch, .. } => {
             let mut ss = kando_core::board::sync::init_shadow_for_gitsync(&ctx.project_root, branch)?;
             kando_core::board::sync::pull_shadow(&mut ss);
+            let stale = named_card_id().and_then(|id| ss.renumbered.iter().find(|c| c.from == id).cloned());
+            tell_about_new_ids(&mut ss);
+            if let Some(card) = stale {
+                // The id now belongs to somebody else's card. Going on would
+                // change that one, and guessing the new id could be wrong too.
+                bail!(
+                    "Card {} got the new id {} in this sync, so nothing was done. Run the command again with the id you mean.",
+                    card.from,
+                    card.to
+                );
+            }
             Some(ss)
         }
         BoardMode::Local => None,
     };
     Ok((ctx, sync_state, lock))
+}
+
+/// The card id this command was given, for commands that act on one card.
+static NAMED_CARD_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn named_card_id() -> Option<&'static str> {
+    NAMED_CARD_ID.get().and_then(|id| id.as_deref())
+}
+
+fn card_id_named_by(command: &Command) -> Option<&str> {
+    match command {
+        Command::Delete { card_id }
+        | Command::Edit { card_id, .. }
+        | Command::Move { card_id, .. }
+        | Command::Show { card_id, .. }
+        | Command::Trash { action: Some(TrashAction::Restore { card_id, .. }), .. }
+        | Command::Archive { action: Some(ArchiveAction::Restore { card_id, .. }) } => Some(card_id),
+        _ => None,
+    }
+}
+
+/// Say which cards the last pull gave a new id. It goes to stderr so the
+/// output of a command stays what a script expects.
+fn tell_about_new_ids(sync_state: &mut kando_core::board::sync::SyncState) {
+    let cards = std::mem::take(&mut sync_state.renumbered);
+    if let Some(notice) = kando_core::board::sync::renumbered_notice(&cards) {
+        eprintln!("{notice}");
+    }
 }
 
 fn cmd_init(cwd: &Path, name: &str, git_branch: Option<String>) -> color_eyre::Result<()> {
@@ -1377,6 +1417,7 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
 
         println!("Pulling from remote...");
         let status = sync::pull_shadow(&mut sync_state);
+        tell_about_new_ids(&mut sync_state);
         report_sync_pull(status, &sync_state)?;
 
         println!("Pushing to remote...");
@@ -1416,6 +1457,7 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
 
     println!("Pulling from remote...");
     let status = sync::pull(&mut sync_state, kando_dir);
+    tell_about_new_ids(&mut sync_state);
     report_sync_pull(status, &sync_state)?;
 
     println!("Pushing to remote...");
@@ -2282,7 +2324,11 @@ fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool, csv: bool) -> 
             let title = entry.title.clone();
             let col_name = board.columns[target_col].name.clone();
 
-            restore_card(kando_dir, &card_id, target_slug)?;
+            let old_id = card_id;
+            let card_id = restore_card(kando_dir, &old_id, target_slug)?;
+            if card_id != old_id {
+                eprintln!("Card {old_id} is now card {card_id}, because the board already has a card {old_id}.");
+            }
             if let Some(ref mut ss) = sync {
                 ctx.sync_push(ss, &format!("Restore #{card_id} from trash to {col_name}"));
             }
@@ -3094,6 +3140,11 @@ fn format_log_entry(entry: &serde_json::Value) -> String {
             extra_str(entry, "to")
         ),
         "restore" => format!("Restored \"{title}\" to {}", extra_str(entry, "column")),
+        "renumber" => format!(
+            "Renumbered \"{title}\" from {} to {}",
+            extra_str(entry, "from"),
+            extra_str(entry, "id")
+        ),
         "unarchive" => format!("Unarchived \"{title}\" to {}", extra_str(entry, "to")),
         "col-add" => format!("Added column \"{title}\""),
         "col-remove" => format!("Removed column \"{title}\""),
@@ -4122,6 +4173,34 @@ mod tests {
     fn format_log_entry_auto_close() {
         let entry: serde_json::Value = serde_json::json!({"action": "auto-close", "title": "Stale task", "from": "In Progress", "to": "Archive"});
         assert_eq!(format_log_entry(&entry), "Auto-closed \"Stale task\" from In Progress \u{2192} Archive");
+    }
+
+    #[test]
+    fn commands_that_act_on_one_card_name_its_id() {
+        use clap::Parser;
+        let named = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            cli.command.as_ref().and_then(card_id_named_by).map(str::to_string)
+        };
+        for args in [
+            &["kando", "delete", "7"][..],
+            &["kando", "edit", "7", "--title", "x"],
+            &["kando", "move", "7", "done"],
+            &["kando", "show", "7"],
+            &["kando", "trash", "restore", "7"],
+            &["kando", "archive", "restore", "7"],
+        ] {
+            assert_eq!(named(args).as_deref(), Some("7"), "{args:?}");
+        }
+        for args in [&["kando", "list"][..], &["kando", "add", "7"], &["kando", "sync"], &["kando", "trash"]] {
+            assert_eq!(named(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn format_log_entry_renumber() {
+        let entry: serde_json::Value = serde_json::json!({"action": "renumber", "id": "43", "title": "Task", "from": "42"});
+        assert_eq!(format_log_entry(&entry), "Renumbered \"Task\" from 42 to 43");
     }
 
     #[test]

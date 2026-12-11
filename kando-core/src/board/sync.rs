@@ -27,6 +27,47 @@ pub struct SyncState {
     /// When a command last gave up on the remote. The remote is left alone
     /// for a while after that.
     pub gave_up_at: Option<Instant>,
+    /// Cards a pull gave a new id, see [`Renumbered`]. Whoever tells the
+    /// user about them takes them out.
+    pub renumbered: Vec<Renumbered>,
+}
+
+/// A card that got a new id during a pull, because a card with its old id
+/// had reached the remote first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renumbered {
+    pub from: String,
+    pub to: String,
+    pub title: String,
+}
+
+/// One sentence that tells the user which of their cards have a new id, or
+/// `None` when there are none.
+pub fn renumbered_notice(cards: &[Renumbered]) -> Option<String> {
+    let name = |c: &Renumbered| format!("your card {} \"{}\" is now card {}", c.from, c.title, c.to);
+    let (mut list, reason) = match cards {
+        [] => return None,
+        [one] => (name(one), format!("the remote already had a card {}", one.from)),
+        many => {
+            let names: Vec<String> = many.iter().map(name).collect();
+            let (last, rest) = names.split_last().expect("more than one card");
+            (
+                format!("{} and {last}", rest.join(", ")),
+                "the remote already had cards with those ids".to_string(),
+            )
+        }
+    };
+    list.replace_range(..1, "Y");
+    Some(format!("{list}, because {reason}."))
+}
+
+/// The same in a few words, for places with one short line to spare.
+pub fn renumbered_short_notice(cards: &[Renumbered]) -> Option<String> {
+    if cards.is_empty() {
+        return None;
+    }
+    let pairs: Vec<String> = cards.iter().map(|c| format!("{} to {}", c.from, c.to)).collect();
+    Some(format!("Renumbered: {}", pairs.join(", ")))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -622,6 +663,7 @@ fn open_shadow(remote_url: &str, branch: &str) -> Result<SyncState, SyncError> {
         network_limit,
         push_limit: network_limit,
         gave_up_at: None,
+        renumbered: Vec::new(),
     })
 }
 
@@ -850,6 +892,7 @@ fn pull_in_shadow(state: &mut SyncState) -> (SyncStatus, bool) {
         return (SyncStatus::Offline, false);
     }
 
+    let ours = rev_parse(&state.shadow_path, "HEAD");
     let output = run_network_git(
         git_cmd(&state.shadow_path).args(["pull", "--rebase", "--autostash"]),
         state.network_limit,
@@ -885,15 +928,28 @@ fn pull_in_shadow(state: &mut SyncState) -> (SyncStatus, bool) {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
             if stdout.contains("Already up to date") || stderr.contains("Already up to date") {
-                (SyncStatus::AlreadyUpToDate, true)
-            } else {
-                (SyncStatus::Updated, true)
+                return (SyncStatus::AlreadyUpToDate, true);
             }
+
+            // The pull went through, but a card made here can still share
+            // its id with one from the remote in another column.
+            if let Some(ours) = &ours {
+                renumber_after_pull(state, ours);
+            }
+            (SyncStatus::Updated, true)
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             match abort_rebase_if_in_progress(&state.shadow_path) {
                 Ok(true) => {
+                    // The usual reason is a card made here and one made
+                    // elsewhere with the same id. That one kando can sort
+                    // out by itself.
+                    if ours.as_deref().is_some_and(|ours| rebase_around_id_clashes(state, ours)) {
+                        state.online = true;
+                        state.last_error = None;
+                        return (SyncStatus::Updated, true);
+                    }
                     record_failure(state, CONFLICT_MESSAGE.to_string());
                     (SyncStatus::Conflict, false)
                 }
@@ -916,6 +972,286 @@ fn pull_in_shadow(state: &mut SyncState) -> (SyncStatus, bool) {
         Err(e) => {
             record_failure(state, format!("git pull failed: {e}"));
             (SyncStatus::Offline, false)
+        }
+    }
+}
+
+/// The commit `rev` names, if it names one.
+fn rev_parse(shadow_path: &Path, rev: &str) -> Option<String> {
+    let out = git_cmd(shadow_path)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+        .output()
+        .ok()?;
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !hash.is_empty()).then_some(hash)
+}
+
+/// Run a git command in the shadow that is expected to work.
+fn git_ok(shadow_path: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git_cmd(shadow_path).args(args).output();
+    match &output {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        _ => Err(command_error(output, &format!("git {}", args[0])).unwrap_or_default()),
+    }
+}
+
+/// A card file in a commit: its id, its path in the repository and whether
+/// it sits in a column. The other place is the trash.
+struct CardFile {
+    id: u32,
+    path: String,
+    in_column: bool,
+}
+
+/// The card files in `rev` that are named after a numeric id, which is every
+/// card kando wrote itself.
+fn card_files(shadow_path: &Path, rev: &str) -> Vec<CardFile> {
+    let listing = git_ok(
+        shadow_path,
+        &["ls-tree", "-r", "-z", "--name-only", rev, "--", ".kando/columns", ".kando/trash"],
+    )
+    .unwrap_or_default();
+    listing
+        .split('\0')
+        .filter_map(|path| {
+            let parts: Vec<&str> = path.split('/').collect();
+            let (name, in_column) = match parts.as_slice() {
+                [".kando", "columns", _, name] => (name, true),
+                [".kando", "trash", name] => (name, false),
+                _ => return None,
+            };
+            let id = name.strip_suffix(".md")?.parse().ok()?;
+            Some(CardFile { id, path: path.to_string(), in_column })
+        })
+        .collect()
+}
+
+/// `next_card_id` from the board config in `rev`.
+fn next_card_id_in(shadow_path: &Path, rev: &str) -> Option<u32> {
+    let config = git_ok(shadow_path, &["show", &format!("{rev}:.kando/config.toml")]).ok()?;
+    crate::board::storage::next_card_id_in_config(&config)
+}
+
+/// What has to happen to give every card that clashes a new id.
+struct ClashPlan {
+    /// The commit both sides started from.
+    base: String,
+    /// The card files made here that have to move, with their new ids.
+    moves: Vec<(CardFile, u32)>,
+}
+
+/// Find the cards that were made here, in `ours`, under an id that a card
+/// from the remote also got since both sides last agreed. `None` when there
+/// are none, or when this side has no commits of its own.
+fn plan_for_id_clashes(shadow_path: &Path, ours: &str) -> Option<ClashPlan> {
+    let theirs = rev_parse(shadow_path, "@{upstream}")?;
+    let base = git_ok(shadow_path, &["merge-base", ours, &theirs]).ok()?.trim().to_string();
+    if base.is_empty() || base == ours || base == theirs {
+        return None;
+    }
+
+    let known: HashSet<u32> = card_files(shadow_path, &base).iter().map(|c| c.id).collect();
+    let their_files = card_files(shadow_path, &theirs);
+    let their_new: HashSet<u32> = their_files
+        .iter()
+        .map(|c| c.id)
+        .filter(|id| !known.contains(id))
+        .collect();
+    let our_files = card_files(shadow_path, ours);
+
+    let clashing: Vec<&CardFile> = our_files
+        .iter()
+        .filter(|c| their_new.contains(&c.id))
+        // The very same file on both sides is one card, not two.
+        .filter(|c| {
+            let blob = |rev: &str| rev_parse_blob(shadow_path, &format!("{rev}:{}", c.path));
+            blob(ours).is_none() || blob(ours) != blob(&theirs)
+        })
+        .collect();
+    if clashing.is_empty() {
+        return None;
+    }
+
+    let mut next = our_files
+        .iter()
+        .chain(&their_files)
+        .map(|c| c.id.saturating_add(1))
+        .chain(next_card_id_in(shadow_path, ours))
+        .chain(next_card_id_in(shadow_path, &theirs))
+        .max()
+        .unwrap_or(1);
+    let mut moves = Vec::new();
+    let mut clashing: Vec<CardFile> = clashing
+        .into_iter()
+        .map(|c| CardFile { id: c.id, path: c.path.clone(), in_column: c.in_column })
+        .collect();
+    clashing.sort_by_key(|c| c.id);
+    for card in clashing {
+        moves.push((card, next));
+        next = next.checked_add(1)?;
+    }
+    Some(ClashPlan { base, moves })
+}
+
+/// The blob `spec` names, as in `<commit>:<path>`.
+fn rev_parse_blob(shadow_path: &Path, spec: &str) -> Option<String> {
+    let out = git_cmd(shadow_path)
+        .args(["rev-parse", "--verify", "--quiet", spec])
+        .output()
+        .ok()?;
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !hash.is_empty()).then_some(hash)
+}
+
+/// Give the planned card files their new ids in the shadow's working tree.
+fn move_clashing_cards(shadow_path: &Path, plan: &ClashPlan) -> std::io::Result<Vec<Renumbered>> {
+    let mut done = Vec::new();
+    let mut written = Vec::new();
+    for (card, new_id) in &plan.moves {
+        let from = shadow_path.join(&card.path);
+        let to = from.with_file_name(format!("{new_id}.md"));
+        let moved = move_clashing_card(shadow_path, card, &from, &to, *new_id);
+        match moved {
+            Ok(title) => {
+                written.push(to);
+                done.push(Renumbered {
+                    from: card.id.to_string(),
+                    to: new_id.to_string(),
+                    title,
+                });
+            }
+            Err(e) => {
+                // The callers put the tracked files back with git. The files
+                // written here are new to git, so they have to go by hand or
+                // every later pull would leave one more copy of the card.
+                for path in written {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Give one card file its new id and return the card's title.
+fn move_clashing_card(
+    shadow_path: &Path,
+    card: &CardFile,
+    from: &Path,
+    to: &Path,
+    new_id: u32,
+) -> std::io::Result<String> {
+    let title = crate::board::storage::renumber_card_file(from, to, &new_id.to_string())?;
+    if !card.in_column {
+        // A card in the trash is also listed there under its id.
+        crate::board::storage::renumber_trash_entry(
+            &shadow_path.join(".kando"),
+            &card.id.to_string(),
+            &new_id.to_string(),
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    Ok(title)
+}
+
+/// Note the new ids in the activity log, make sure the next new card gets an
+/// id above them, commit that and remember the cards for the user.
+fn finish_renumbering(state: &mut SyncState, done: Vec<Renumbered>) -> bool {
+    use crate::board::storage;
+
+    let kando_dir = state.shadow_path.join(".kando");
+    let needed = done
+        .iter()
+        .filter_map(|c| c.to.parse::<u32>().ok())
+        .max()
+        .map_or(1, |n| n.saturating_add(1));
+    if let Err(e) = storage::raise_next_card_id(&kando_dir, needed) {
+        record_failure(state, format!("could not update the board config: {e}"));
+        return false;
+    }
+    for card in &done {
+        storage::log_activity(&kando_dir, "renumber", &card.to, &card.title, &[("from", &card.from)]);
+    }
+
+    let message = match done.as_slice() {
+        [one] => format!("Renumber card #{} to #{}", one.from, one.to),
+        many => format!("Renumber {} cards", many.len()),
+    };
+    if commit_staged(state, &message).is_err() {
+        return false;
+    }
+    state.renumbered.extend(done);
+    true
+}
+
+/// After a pull that went through: give cards made here a new id when the
+/// remote brought a card with the same one. True when any card was renumbered.
+fn renumber_after_pull(state: &mut SyncState, ours: &str) -> bool {
+    let Some(plan) = plan_for_id_clashes(&state.shadow_path, ours) else {
+        return false;
+    };
+    // After the rebase the cards made here are still where they were, unless
+    // the remote put a file in the same place. Then the pull would not have
+    // gone through.
+    match move_clashing_cards(&state.shadow_path, &plan) {
+        Ok(done) => finish_renumbering(state, done),
+        Err(e) => {
+            // Leave the shadow as the pull left it.
+            let _ = git_ok(&state.shadow_path, &["reset", "--hard", "HEAD"]);
+            state.last_error = Some(format!("could not renumber a card: {e}"));
+            false
+        }
+    }
+}
+
+/// After a pull that stopped on a conflict and was put back: if cards made
+/// here share their id with cards from the remote, give them new ids and
+/// rebase again. True when that worked and the shadow now holds both sides.
+///
+/// The commits made here since the last sync become one, because the rebase
+/// would otherwise stop at the commit that first added the card. If the
+/// rebase still fails, the shadow goes back to `ours` untouched.
+fn rebase_around_id_clashes(state: &mut SyncState, ours: &str) -> bool {
+    let shadow = state.shadow_path.clone();
+    let Some(plan) = plan_for_id_clashes(&shadow, ours) else {
+        return false;
+    };
+    // Going back to `ours` below throws away whatever is not committed, so
+    // only start from a clean shadow.
+    let clean = git_ok(&shadow, &["status", "--porcelain", "--untracked-files=no"]);
+    if !matches!(clean.as_deref(), Ok("")) || rev_parse(&shadow, "HEAD").as_deref() != Some(ours) {
+        return false;
+    }
+
+    let attempt = || -> Result<Vec<Renumbered>, String> {
+        let subjects = git_ok(&shadow, &["log", "--reverse", "--format=%s", &format!("{}..{ours}", plan.base)])?;
+        let subjects: Vec<&str> = subjects.lines().collect();
+        let message = match subjects.as_slice() {
+            [one] => one.to_string(),
+            many => format!("{LOCAL_CHANGES_MESSAGE}\n\n{}", many.join("\n")),
+        };
+
+        git_ok(&shadow, &["reset", "--soft", &plan.base])?;
+        let done = move_clashing_cards(&shadow, &plan).map_err(|e| e.to_string())?;
+        // Both sides counted up `next_card_id`. Take the remote's number so
+        // the two changes are the same one. It is raised again afterwards.
+        if let Some(theirs) = next_card_id_in(&shadow, "@{upstream}") {
+            crate::board::storage::set_next_card_id(&shadow.join(".kando"), theirs)
+                .map_err(|e| e.to_string())?;
+        }
+        git_ok(&shadow, &["add", "-A", ".kando/"])?;
+        git_ok(&shadow, &["commit", "-m", &message])?;
+        git_ok(&shadow, &["rebase", "@{upstream}"])?;
+        Ok(done)
+    };
+
+    match attempt() {
+        Ok(done) => finish_renumbering(state, done),
+        Err(_) => {
+            let _ = abort_rebase_if_in_progress(&shadow);
+            let _ = git_ok(&shadow, &["reset", "--hard", ours]);
+            false
         }
     }
 }

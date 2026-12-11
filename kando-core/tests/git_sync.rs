@@ -1263,3 +1263,595 @@ fn inherited_git_dir_child() {
         state.last_error
     );
 }
+
+// ── The same card id handed out twice ────────────────────────────────────────
+
+/// A board config with the given `next_card_id`.
+fn write_config(kando_dir: &Path, next_card_id: u32) {
+    std::fs::create_dir_all(kando_dir).unwrap();
+    std::fs::write(
+        kando_dir.join("config.toml"),
+        format!(
+            "[board]\nname = \"Test\"\nnext_card_id = {next_card_id}\n\n[[columns]]\nslug = \"backlog\"\norder = 0\n\n[[columns]]\nslug = \"done\"\norder = 1\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// A fixture whose board has a config, with card 1 in it and 2 up next.
+fn fixture_with_config() -> Fixture {
+    let f = fixture("kando", true);
+    write_config(&f.kando_dir(), 2);
+    git(&f.work, &["add", "-A"]);
+    git(&f.work, &["commit", "-m", "add config"]);
+    git(&f.work, &["push", "origin", "kando"]);
+    f
+}
+
+/// A teammate adds cards with the given ids and titles to a column, counts
+/// `next_card_id` up when the board has a config, and pushes.
+fn teammate_adds(f: &Fixture, name: &str, column: &str, cards: &[(&str, &str)]) {
+    let mate = f.clone_as(name);
+    git(&mate, &["checkout", "kando"]);
+    let kando_dir = mate.join(".kando");
+    for (id, title) in cards {
+        write_card(&kando_dir, column, id, title);
+    }
+    if kando_dir.join("config.toml").exists() {
+        let highest = cards.iter().map(|(id, _)| id.parse::<u32>().unwrap()).max().unwrap();
+        write_config(&kando_dir, highest + 1);
+    }
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-m", "teammate adds cards"]);
+    git(&mate, &["push", "origin", "kando"]);
+}
+
+fn title_of(path: &Path) -> String {
+    let card = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let line = card.lines().find(|l| l.starts_with("title = ")).expect("no title line");
+    line.trim_start_matches("title = ").trim_matches('"').to_string()
+}
+
+fn id_of(path: &Path) -> String {
+    let card = std::fs::read_to_string(path).unwrap();
+    let line = card.lines().find(|l| l.starts_with("id = ")).expect("no id line");
+    line.trim_start_matches("id = ").trim_matches('"').to_string()
+}
+
+fn next_card_id(kando_dir: &Path) -> u32 {
+    let config = std::fs::read_to_string(kando_dir.join("config.toml")).unwrap();
+    let line = config.lines().find(|l| l.starts_with("next_card_id")).unwrap();
+    line.split('=').nth(1).unwrap().trim().parse().unwrap()
+}
+
+fn renumbered(from: &str, to: &str, title: &str) -> kando_core::board::sync::Renumbered {
+    kando_core::board::sync::Renumbered { from: from.into(), to: to.into(), title: title.into() }
+}
+
+#[test]
+fn a_card_with_an_id_the_remote_also_handed_out_gets_the_next_free_id() {
+    let f = fixture_with_config();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    // Both sides add card 2 to the same column without seeing each other.
+    write_card(&board, "backlog", "2", "Mine");
+    write_config(&board, 3);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "Add card #2 \"Mine\""]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert!(state.online);
+    assert_eq!(state.last_error, None);
+    assert_eq!(state.renumbered, vec![renumbered("2", "3", "Mine")]);
+
+    // The card that reached the remote first keeps its number.
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "2")), "Theirs");
+    let mine = card_path(&state.shadow_path, "backlog", "3");
+    assert_eq!(title_of(&mine), "Mine");
+    assert_eq!(id_of(&mine), "3");
+    assert_eq!(next_card_id(&board), 4);
+    assert_shadow_is_clean(&state.shadow_path);
+    // The one commit made here keeps its message.
+    let subjects = git(&state.shadow_path, &["log", "--format=%s", "@{upstream}..HEAD"]);
+    assert!(subjects.lines().any(|l| l == "Add card #2 \"Mine\""), "{subjects}");
+
+    // And it goes out like any other change.
+    assert_eq!(commit_and_push_shadow(&mut state, "sync"), PushOutcome::Pushed, "{:?}", state.last_error);
+    let fresh = f.clone_as("fresh");
+    git(&fresh, &["checkout", "kando"]);
+    assert_eq!(title_of(&card_path(&fresh, "backlog", "2")), "Theirs");
+    assert_eq!(title_of(&card_path(&fresh, "backlog", "3")), "Mine");
+    assert_eq!(next_card_id(&fresh.join(".kando")), 4);
+}
+
+#[test]
+fn the_same_id_in_two_columns_is_renumbered_too() {
+    // git sees no conflict here, and the board would end up with two cards 2.
+    let f = fixture_with_config();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_card(&board, "done", "2", "Mine");
+    write_config(&board, 3);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "3", "Mine")]);
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "2")), "Theirs");
+    assert!(!card_path(&state.shadow_path, "done", "2").exists(), "the old file is still there");
+    assert_eq!(id_of(&card_path(&state.shadow_path, "done", "3")), "3");
+    assert_eq!(next_card_id(&board), 4);
+    assert_shadow_is_clean(&state.shadow_path);
+}
+
+#[test]
+fn several_clashing_cards_get_ids_above_everything_on_both_sides() {
+    let f = fixture_with_config();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    // Two commits here, three cards there.
+    write_card(&board, "backlog", "2", "Mine A");
+    write_config(&board, 3);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+    write_card(&board, "backlog", "3", "Mine B");
+    write_config(&board, 4);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 3"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs A"), ("3", "Theirs B"), ("4", "Theirs C")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(
+        state.renumbered,
+        vec![renumbered("2", "5", "Mine A"), renumbered("3", "6", "Mine B")]
+    );
+    for (id, title) in [("2", "Theirs A"), ("3", "Theirs B"), ("4", "Theirs C"), ("5", "Mine A"), ("6", "Mine B")] {
+        let path = card_path(&state.shadow_path, "backlog", id);
+        assert_eq!(title_of(&path), title);
+        assert_eq!(id_of(&path), id);
+    }
+    assert_eq!(next_card_id(&board), 7);
+    assert_shadow_is_clean(&state.shadow_path);
+}
+
+#[test]
+fn renumbering_changes_nothing_in_the_card_but_its_id() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    let original = "---\nid = \"2\"\ntitle = \"Mine\"\nextra = \"kept\"\n---\n\nid = \"2\" in the body stays\n";
+    std::fs::write(card_path(&state.shadow_path, "backlog", "2"), original).unwrap();
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    let card = std::fs::read_to_string(card_path(&state.shadow_path, "backlog", "3")).unwrap();
+    assert_eq!(card, original.replacen("id = \"2\"", "id = \"3\"", 1));
+}
+
+#[test]
+fn a_renumbered_card_is_noted_in_the_activity_log() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "2", "Mine");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    let log = std::fs::read_to_string(state.shadow_path.join(".kando/activity.log")).unwrap();
+    let line = log.lines().last().unwrap();
+    assert!(line.contains("\"action\":\"renumber\""), "{line}");
+    assert!(line.contains("\"id\":\"3\""), "{line}");
+    assert!(line.contains("\"from\":\"2\""), "{line}");
+    assert_shadow_is_clean(&state.shadow_path);
+}
+
+#[test]
+fn an_id_clash_next_to_a_real_conflict_leaves_everything_as_it_was() {
+    let f = fixture_with_config();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_card(&board, "backlog", "1", "Ours");
+    write_card(&board, "backlog", "2", "Mine");
+    write_config(&board, 3);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "our changes"]);
+    let ours = git(&state.shadow_path, &["rev-parse", "HEAD"]);
+
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    write_card(&mate.join(".kando"), "backlog", "1", "Theirs");
+    write_card(&mate.join(".kando"), "backlog", "2", "Their card");
+    write_config(&mate.join(".kando"), 3);
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-m", "their changes"]);
+    git(&mate, &["push", "origin", "kando"]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Conflict);
+    assert!(state.renumbered.is_empty());
+    assert_eq!(git(&state.shadow_path, &["rev-parse", "HEAD"]), ours);
+    assert_shadow_is_clean(&state.shadow_path);
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "2")), "Mine");
+    assert!(!card_path(&state.shadow_path, "backlog", "3").exists());
+    assert_eq!(next_card_id(&board), 3);
+}
+
+#[test]
+fn an_id_the_remote_used_and_threw_away_is_not_reused_either() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "2", "Mine");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+
+    // The teammate's card 2 is already in the trash when it arrives.
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    let trash = mate.join(".kando/trash");
+    std::fs::create_dir_all(&trash).unwrap();
+    std::fs::write(trash.join("2.md"), "---\nid = \"2\"\ntitle = \"Theirs\"\n---\n").unwrap();
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-m", "add and delete card 2"]);
+    git(&mate, &["push", "origin", "kando"]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "3", "Mine")]);
+    assert!(state.shadow_path.join(".kando/trash/2.md").exists());
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "3")), "Mine");
+}
+
+#[test]
+fn a_pull_with_new_cards_on_one_side_only_renumbers_nothing() {
+    let f = fixture_with_config();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    // An edit here, a new card there.
+    write_card(&state.shadow_path.join(".kando"), "backlog", "1", "Edited");
+    git(&state.shadow_path, &["commit", "-am", "edit card 1"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert!(state.renumbered.is_empty());
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "1")), "Edited");
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "2")), "Theirs");
+    assert_eq!(next_card_id(&state.shadow_path.join(".kando")), 3);
+}
+
+#[test]
+fn a_local_board_gets_both_cards_after_an_id_clash() {
+    let f = fixture_with_config();
+    let (mut state, _guard) = shadow_for(&f, "kando");
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::AlreadyUpToDate);
+
+    write_card(&f.kando_dir(), "backlog", "2", "Mine");
+    write_config(&f.kando_dir(), 3);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull(&mut state, &f.kando_dir()), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "3", "Mine")]);
+    assert_eq!(title_of(&card_path(&f.work, "backlog", "2")), "Theirs");
+    assert_eq!(title_of(&card_path(&f.work, "backlog", "3")), "Mine");
+    assert_eq!(id_of(&card_path(&f.work, "backlog", "3")), "3");
+    assert_eq!(next_card_id(&f.kando_dir()), 4);
+
+    assert_eq!(
+        commit_and_push(&mut state, &f.kando_dir(), "sync"),
+        PushOutcome::Pushed,
+        "{:?}",
+        state.last_error
+    );
+    let fresh = f.clone_as("fresh");
+    git(&fresh, &["checkout", "kando"]);
+    assert_eq!(title_of(&card_path(&fresh, "backlog", "3")), "Mine");
+}
+
+#[test]
+fn the_notice_names_every_renumbered_card() {
+    use kando_core::board::sync::{renumbered_notice, renumbered_short_notice};
+    assert_eq!(renumbered_short_notice(&[]), None);
+    assert_eq!(renumbered_short_notice(&[renumbered("2", "3", "Mine")]).unwrap(), "Renumbered: 2 to 3");
+    assert_eq!(
+        renumbered_short_notice(&[renumbered("2", "5", "A"), renumbered("3", "6", "B")]).unwrap(),
+        "Renumbered: 2 to 5, 3 to 6"
+    );
+    assert_eq!(renumbered_notice(&[]), None);
+    assert_eq!(
+        renumbered_notice(&[renumbered("2", "3", "Mine")]).unwrap(),
+        "Your card 2 \"Mine\" is now card 3, because the remote already had a card 2."
+    );
+    assert_eq!(
+        renumbered_notice(&[
+            renumbered("2", "5", "A"),
+            renumbered("3", "6", "B"),
+            renumbered("4", "7", "C")
+        ])
+        .unwrap(),
+        "Your card 2 \"A\" is now card 5, your card 3 \"B\" is now card 6 and your card 4 \"C\" is now card 7, because the remote already had cards with those ids."
+    );
+}
+
+#[test]
+fn an_id_clash_with_log_lines_on_both_sides_keeps_every_line() {
+    let f = fixture_with_log();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_card(&board, "backlog", "2", "Mine");
+    append_line(&board.join("activity.log"), r#"{"action":"create","id":"2","title":"Mine"}"#);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    write_card(&mate.join(".kando"), "backlog", "2", "Theirs");
+    append_line(&mate.join(".kando/activity.log"), r#"{"action":"create","id":"2","title":"Theirs"}"#);
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-m", "add card 2"]);
+    git(&mate, &["push", "origin", "kando"]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "3", "Mine")]);
+    let log = std::fs::read_to_string(board.join("activity.log")).unwrap();
+    for part in [r#""action":"start""#, r#""title":"Mine""#, r#""title":"Theirs""#, r#""action":"renumber""#] {
+        assert!(log.contains(part), "{part} is missing from the log:\n{log}");
+    }
+    assert!(!log.contains("<<<<<<<"), "{log}");
+    assert_shadow_is_clean(&state.shadow_path);
+}
+
+#[test]
+fn a_new_id_is_above_the_remote_cards_on_a_board_without_a_counter() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "2", "Mine");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs A"), ("3", "Theirs B"), ("4", "Theirs C")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "5", "Mine")]);
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "4")), "Theirs C");
+}
+
+#[test]
+fn a_new_id_is_not_below_the_counter_on_the_remote() {
+    // The remote has handed out ids up to 8 and the cards are gone again, so
+    // only its counter still knows.
+    let f = fixture_with_config();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_card(&board, "done", "2", "Mine");
+    write_config(&board, 3);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+
+    let mate = f.clone_as("mate");
+    git(&mate, &["checkout", "kando"]);
+    write_card(&mate.join(".kando"), "backlog", "2", "Theirs");
+    write_config(&mate.join(".kando"), 9);
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-m", "their cards"]);
+    git(&mate, &["push", "origin", "kando"]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "9", "Mine")]);
+    assert_eq!(next_card_id(&board), 10);
+}
+
+#[test]
+fn the_very_same_card_file_on_both_sides_is_one_card() {
+    // For example a card that came in over another route, like a restored
+    // backup. Nothing clashes, so nothing is renumbered.
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+
+    write_card(&state.shadow_path.join(".kando"), "backlog", "2", "Same");
+    write_card(&state.shadow_path.join(".kando"), "backlog", "1", "Edited here");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Same")]);
+
+    assert_ne!(pull_shadow(&mut state), SyncStatus::Offline, "{:?}", state.last_error);
+    assert!(state.renumbered.is_empty(), "{:?}", state.renumbered);
+    assert!(!card_path(&state.shadow_path, "backlog", "3").exists());
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "2")), "Same");
+}
+
+/// Put a card straight into the trash of a board, the way a delete leaves it.
+fn write_trashed_card(kando_dir: &Path, id: &str, title: &str) {
+    let trash = kando_dir.join("trash");
+    std::fs::create_dir_all(&trash).unwrap();
+    std::fs::write(trash.join(format!("{id}.md")), format!("---\nid = \"{id}\"\ntitle = \"{title}\"\n---\n")).unwrap();
+    std::fs::write(
+        trash.join("_meta.toml"),
+        format!("[[entries]]\nid = \"{id}\"\ndeleted = \"2026-01-01T00:00:00Z\"\nfrom_column = \"done\"\ntitle = \"{title}\"\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_card_made_and_deleted_here_gets_a_new_id_in_the_trash() {
+    // Otherwise restoring it later would put a second card 2 on the board.
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_trashed_card(&board, "2", "Mine");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add and delete card 2"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "3", "Mine")]);
+    assert!(!board.join("trash/2.md").exists());
+    assert_eq!(id_of(&board.join("trash/3.md")), "3");
+    let trash = kando_core::board::storage::load_trash(&board);
+    assert_eq!(trash.len(), 1);
+    assert_eq!((trash[0].id.as_str(), trash[0].title.as_str()), ("3", "Mine"));
+    assert_shadow_is_clean(&state.shadow_path);
+
+    // It can come back without getting in the way of the other card 2.
+    kando_core::board::storage::restore_card(&board, "3", "backlog").unwrap();
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "2")), "Theirs");
+    assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "3")), "Mine");
+}
+
+/// A card file the renumbering cannot handle, because it has no id line.
+fn write_card_without_id(kando_dir: &Path, column: &str, name: &str) {
+    let dir = kando_dir.join("columns").join(column);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.md")), "---\ntitle = \"Broken\"\n---\n").unwrap();
+}
+
+#[test]
+fn a_renumbering_that_fails_halfway_after_a_pull_leaves_no_copies() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    // Card 2 can move, card 3 cannot. The columns differ, so the pull itself
+    // goes through.
+    write_card(&board, "done", "2", "Mine");
+    write_card_without_id(&board, "done", "3");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add cards 2 and 3"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs A"), ("3", "Theirs B")]);
+
+    pull_shadow(&mut state);
+    assert!(state.renumbered.is_empty());
+    assert!(state.last_error.as_deref().is_some_and(|e| e.contains("renumber")), "{:?}", state.last_error);
+    assert_eq!(title_of(&card_path(&state.shadow_path, "done", "2")), "Mine");
+    assert!(!card_path(&state.shadow_path, "done", "4").exists());
+    assert_eq!(git(&state.shadow_path, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_renumbering_that_fails_halfway_on_a_conflict_leaves_no_copies() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_card(&board, "backlog", "2", "Mine");
+    write_card_without_id(&board, "backlog", "3");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add cards 2 and 3"]);
+    let ours = git(&state.shadow_path, &["rev-parse", "HEAD"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs A"), ("3", "Theirs B")]);
+
+    // Every pull tries again, and none of them may leave a file behind.
+    for _ in 0..2 {
+        assert_eq!(pull_shadow(&mut state), SyncStatus::Conflict);
+        assert!(state.renumbered.is_empty());
+        assert_eq!(git(&state.shadow_path, &["rev-parse", "HEAD"]), ours);
+        assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "2")), "Mine");
+        assert!(!card_path(&state.shadow_path, "backlog", "4").exists());
+        assert_eq!(git(&state.shadow_path, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn clashing_cards_keep_their_order_past_id_nine() {
+    // Git lists 10.md before 9.md.
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_card(&board, "done", "9", "Mine nine");
+    write_card(&board, "done", "10", "Mine ten");
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add cards 9 and 10"]);
+    teammate_adds(&f, "mate", "backlog", &[("9", "Theirs nine"), ("10", "Theirs ten")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(
+        state.renumbered,
+        vec![renumbered("9", "11", "Mine nine"), renumbered("10", "12", "Mine ten")]
+    );
+}
+
+#[test]
+fn a_new_id_is_not_below_the_counter_on_this_machine() {
+    // The counter here is ahead of the files, as it is after cards were
+    // deleted for good. Those ids must not come back.
+    let f = fixture_with_config();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_card(&board, "backlog", "2", "Mine");
+    write_config(&board, 10);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "add card 2"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "10", "Mine")]);
+    assert_eq!(next_card_id(&board), 11);
+}
+
+#[test]
+fn only_the_clashing_card_changes_in_the_trash_list() {
+    let f = fixture("kando", true);
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    write_trashed_card(&board, "2", "Mine");
+    std::fs::write(board.join("trash/7.md"), "---\nid = \"7\"\ntitle = \"Old\"\n---\n").unwrap();
+    let meta = board.join("trash/_meta.toml");
+    let mut list = std::fs::read_to_string(&meta).unwrap();
+    list.push_str("\n[[entries]]\nid = \"7\"\ndeleted = \"2026-01-01T00:00:00Z\"\nfrom_column = \"done\"\ntitle = \"Old\"\n");
+    std::fs::write(&meta, list).unwrap();
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "delete two cards"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "8", "Mine")]);
+    let mut trash: Vec<(String, String)> = kando_core::board::storage::load_trash(&board)
+        .into_iter()
+        .map(|e| (e.id, e.title))
+        .collect();
+    trash.sort();
+    assert_eq!(trash, vec![("7".to_string(), "Old".to_string()), ("8".to_string(), "Mine".to_string())]);
+}
+
+#[test]
+fn the_commits_around_a_renumbering_say_what_they_hold() {
+    let f = fixture_with_config();
+    let (mut state, _guard) = gitsync_shadow_for(&f, "kando");
+    let board = state.shadow_path.join(".kando");
+
+    // Two commits here that have to become one to get past the clash.
+    write_card(&board, "backlog", "2", "Mine");
+    write_config(&board, 3);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "Add card #2"]);
+    write_card(&board, "done", "3", "Mine too");
+    write_config(&board, 4);
+    git(&state.shadow_path, &["add", "-A"]);
+    git(&state.shadow_path, &["commit", "-m", "Add card #3"]);
+    teammate_adds(&f, "mate", "backlog", &[("2", "Theirs")]);
+
+    assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
+    assert_eq!(state.renumbered, vec![renumbered("2", "4", "Mine")]);
+    assert!(state.online);
+    assert_eq!(state.last_error, None);
+
+    let log = git(&state.shadow_path, &["log", "-2", "--format=%B"]);
+    assert!(log.starts_with("Renumber card #2 to #4"), "{log}");
+    for subject in ["Add card #2", "Add card #3"] {
+        assert!(log.contains(subject), "{log}");
+    }
+}
+
