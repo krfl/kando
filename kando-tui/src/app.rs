@@ -1071,6 +1071,35 @@ fn try_move_card(
 }
 
 /// The error to show for a pull that ended in a conflict.
+/// How long the note about a renumbered card stays up. It can arrive while
+/// nobody is looking, so it gets longer than other notes.
+const RENUMBERED_NOTE_STAYS: Duration = Duration::from_secs(15);
+
+/// Tell the user about cards the last pull gave a new id, and keep pointing
+/// at them. `selected_before` is the card the cursor was on before the pull.
+/// The reload after the pull looks that id up again, and by then it belongs
+/// to somebody else's card.
+fn note_renumbered(state: &mut AppState, board: &Board, selected_before: Option<&str>) {
+    let cards = match state.sync_state.as_mut() {
+        Some(ss) => std::mem::take(&mut ss.renumbered),
+        None => return,
+    };
+    let new_id = |old: &str| cards.iter().find(|c| c.from == old).map(|c| c.to.clone());
+    if let Some(id) = selected_before.and_then(new_id) {
+        select_card_by_id(state, board, &id);
+    }
+    // Undo of a delete looks the card up in the trash by its id.
+    if let Some(deleted) = state.last_delete.as_mut() {
+        if let Some(id) = new_id(&deleted.id) {
+            deleted.id = id;
+        }
+    }
+    if let Some(notice) = sync::renumbered_short_notice(&cards) {
+        state.notify(notice);
+        state.notification_expires = Some(Instant::now() + RENUMBERED_NOTE_STAYS);
+    }
+}
+
 fn conflict_message(ss: &sync::SyncState) -> String {
     ss.last_error
         .clone()
@@ -1139,6 +1168,7 @@ fn background_tick(
         if now.duration_since(timers.last_sync) >= SYNC_INTERVAL
             && (state.sync_state.is_none() || state.try_take_board())
         {
+            let selected_before = state.selected_card_ref(board).map(|c| c.id.clone());
             if let Some(sync_state) = state.sync_state.as_mut() {
                 let status = ctx.sync_pull(sync_state);
                 let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(sync_state));
@@ -1151,6 +1181,7 @@ fn background_tick(
                     state.notify("Synced from remote");
                     reload_board(board, state, kando_dir);
                 }
+                note_renumbered(state, board, selected_before.as_deref());
                 if let Some(msg) = conflict {
                     note_sync_error(state, Some(&msg));
                 }
@@ -1239,6 +1270,7 @@ where
             state.notify("Synced from remote");
         }
         state.sync_state = Some(ss);
+        note_renumbered(&mut state, &board, None);
         note_sync_error(&mut state, init_hint.as_deref());
         if let Some(msg) = conflict {
             note_sync_error(&mut state, Some(&msg));
@@ -1274,6 +1306,7 @@ where
                 Ok(mut sync_state) => {
                     sync_state.push_limit = sync::limit_for_saves(sync_state.push_limit);
                     let init_hint = sync_state.last_error.clone();
+                    let selected_before = state.selected_card_ref(&board).map(|c| c.id.clone());
                     let status = sync::pull(&mut sync_state, kando_dir);
                     let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(&sync_state));
                     state.sync_state = Some(sync_state);
@@ -1281,6 +1314,7 @@ where
                         state.notify("Synced from remote");
                         reload_board(&mut board, &mut state, kando_dir);
                     }
+                    note_renumbered(&mut state, &board, selected_before.as_deref());
                     note_sync_error(&mut state, init_hint.as_deref());
                     if let Some(msg) = conflict {
                         note_sync_error(&mut state, Some(&msg));
@@ -3983,14 +4017,12 @@ fn handle_undo(
     let target_slug = board.columns[target_col].slug.clone();
     // Taken before the reload below, which may change the column list.
     let target_col_name = board.columns[target_col].name.clone();
-    let card_id = entry.id.clone();
-
-    match restore_card(kando_dir, &card_id, &target_slug) {
-        Ok(()) => {
+    match restore_card(kando_dir, &entry.id, &target_slug) {
+        Ok(card_id) => {
             // last_delete was already consumed by .take() above; just clear the session flag.
             state.deleted_this_session = false;
             let reload = reload_board(board, state, kando_dir);
-            append_activity(kando_dir, "restore", &entry.id, &entry.title,
+            append_activity(kando_dir, "restore", &card_id, &entry.title,
                 &[("column", &target_col_name)]);
             if let Some((col_idx, card_idx)) = board.find_card(&card_id) {
                 state.focused_column = col_idx;
@@ -4006,10 +4038,17 @@ fn handle_undo(
                     entry.title,
                     target_col_name,
                 ));
+            } else if card_id != entry.id {
+                // The ids come first, a long title must not push them off the line.
+                state.notify(format!(
+                    "Restored as card {card_id} ({} is taken): {}",
+                    entry.id, entry.title,
+                ));
+                state.notification_expires = Some(Instant::now() + RENUMBERED_NOTE_STAYS);
             } else {
                 state.notify(format!("Restored: {}", entry.title));
             }
-            Ok(Some(format!("Restore card #{} \"{}\" to {}", entry.id, entry.title, target_col_name)))
+            Ok(Some(format!("Restore card #{card_id} \"{}\" to {}", entry.title, target_col_name)))
         }
         Err(e) => {
             // Do NOT clear last_delete; let the user retry
@@ -9354,6 +9393,7 @@ mod tests {
             network_limit: None,
             push_limit: None,
             gave_up_at: None,
+            renumbered: Vec::new(),
         });
         let start = Instant::now();
         // Sync is not due, so no git command runs.
@@ -10117,6 +10157,7 @@ mod tests {
             network_limit: None,
             push_limit: None,
             gave_up_at: None,
+            renumbered: Vec::new(),
         });
         let start = Instant::now();
         let mut timers = BackgroundTimers::new(start);
@@ -10132,5 +10173,92 @@ mod tests {
         assert_eq!(timers.last_sync, later);
         assert!(!state.sync_state.as_ref().unwrap().online, "the pull did not run");
         drop(ctx.lock(Duration::ZERO).expect("still locked after the pull"));
+    }
+
+    /// A state as it is right after a pull renumbered `cards`.
+    fn state_after_renumbering(cards: &[(&str, &str, &str)]) -> AppState {
+        let mut state = AppState::new();
+        state.sync_state = Some(SyncState {
+            shadow_path: std::path::PathBuf::from("no-shadow"),
+            branch: "kando".into(),
+            online: true,
+            last_error: None,
+            network_limit: None,
+            push_limit: None,
+            gave_up_at: None,
+            renumbered: cards
+                .iter()
+                .map(|(from, to, title)| sync::Renumbered {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    title: title.to_string(),
+                })
+                .collect(),
+        });
+        state
+    }
+
+    /// One column holding the teammate's card 2, another card and our own
+    /// card under its new id 3.
+    fn board_after_renumbering() -> Board {
+        let mut board = test_board(&[("Backlog", &["Theirs", "Other", "Mine"])]);
+        for (card, id) in board.columns[0].cards.iter_mut().zip(["2", "5", "3"]) {
+            card.id = id.to_string();
+        }
+        board
+    }
+
+    #[test]
+    fn the_note_about_a_renumbered_card_stays_longer_and_is_said_once() {
+        let board = board_after_renumbering();
+        let mut state = state_after_renumbering(&[("2", "3", "Mine")]);
+
+        note_renumbered(&mut state, &board, None);
+        assert_eq!(
+            state.notification.as_deref(),
+            Some("Renumbered: 2 to 3")
+        );
+        let left = state.notification_expires.unwrap() - Instant::now();
+        assert!(left > Duration::from_secs(10), "{left:?}");
+
+        state.notification = None;
+        note_renumbered(&mut state, &board, None);
+        assert_eq!(state.notification, None);
+    }
+
+    #[test]
+    fn the_cursor_follows_a_card_to_its_new_id() {
+        let board = board_after_renumbering();
+        let mut state = state_after_renumbering(&[("2", "3", "Mine")]);
+        // The reload found the old id again, on the teammate's card.
+        state.selected_card = 0;
+
+        note_renumbered(&mut state, &board, Some("2"));
+        assert_eq!(state.selected_card_ref(&board).unwrap().title, "Mine");
+    }
+
+    #[test]
+    fn the_cursor_stays_put_when_another_card_was_renumbered() {
+        let board = board_after_renumbering();
+        let mut state = state_after_renumbering(&[("2", "3", "Mine")]);
+        state.selected_card = 1;
+
+        note_renumbered(&mut state, &board, Some("5"));
+        assert_eq!(state.selected_card_ref(&board).unwrap().title, "Other");
+    }
+
+    #[test]
+    fn undo_of_a_delete_follows_the_card_to_its_new_id() {
+        let board = board_after_renumbering();
+        let mut state = state_after_renumbering(&[("2", "3", "Mine")]);
+        state.last_delete = Some(kando_core::board::storage::TrashEntry {
+            id: "2".into(),
+            deleted: "2026-01-01T00:00:00Z".into(),
+            from_column: "backlog".into(),
+            title: "Mine".into(),
+        });
+
+        note_renumbered(&mut state, &board, None);
+        assert_eq!(state.last_delete.as_ref().unwrap().id, "3");
     }
 }

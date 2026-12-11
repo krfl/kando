@@ -197,7 +197,7 @@ Kando can sync your board with a git repository, so a team can share one board:
 
 ```sh
 # Initialize with git sync enabled
-kando init --branch kando
+kando init --git kando
 
 # Manually sync with remote
 kando sync
@@ -213,6 +213,7 @@ How it works:
 - **CLI:** A command that changes the board pulls first and pushes afterwards. `kando sync` does both on its own.
 - When offline, changes are saved locally and synced when you're back online
 - Each team member can work on the same board, and changes merge automatically
+- Two people who each add a card before syncing get the same id. The card that reaches the remote first keeps it, and a number that has synced never changes. The other one gets the next free id when it syncs, and Kando tells you the new id. A command that names the old id in that same sync stops without changing anything, so it cannot land on the other person's card. Ids you wrote down elsewhere, in a card's text or a script, still point at the old number.
 
 ### When the remote does not answer
 

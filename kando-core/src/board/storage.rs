@@ -505,10 +505,106 @@ fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 
 /// The `next_card_id` currently in `config.toml`, if it can be read.
 fn next_card_id_on_disk(kando_dir: &Path) -> Option<u32> {
-    let content = fs::read_to_string(kando_dir.join("config.toml")).ok()?;
-    let table: toml::Table = toml::from_str(&content).ok()?;
+    next_card_id_in_config(&fs::read_to_string(kando_dir.join("config.toml")).ok()?)
+}
+
+/// `next_card_id` in the text of a `config.toml`.
+pub(crate) fn next_card_id_in_config(config: &str) -> Option<u32> {
+    let table: toml::Table = toml::from_str(config).ok()?;
     let n = table.get("board")?.get("next_card_id")?.as_integer()?;
     u32::try_from(n).ok()
+}
+
+/// Set `next_card_id` in `config.toml` and leave every other line as it is,
+/// so the change merges with whatever someone else did to the file. Does
+/// nothing when the file or the line is missing.
+pub(crate) fn set_next_card_id(kando_dir: &Path, next: u32) -> std::io::Result<()> {
+    let path = kando_dir.join("config.toml");
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut changed = false;
+    let lines: Vec<String> = content
+        .split_inclusive('\n')
+        .map(|line| {
+            let key = line.trim_start().strip_prefix("next_card_id");
+            if !changed && key.is_some_and(|rest| rest.trim_start().starts_with('=')) {
+                changed = true;
+                let ending = if line.ends_with("\r\n") {
+                    "\r\n"
+                } else if line.ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                format!("next_card_id = {next}{ending}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !changed {
+        return Ok(());
+    }
+    write_atomic(&path, &lines.concat())
+}
+
+/// Raise `next_card_id` in `config.toml` to `at_least` if it is lower.
+pub(crate) fn raise_next_card_id(kando_dir: &Path, at_least: u32) -> std::io::Result<()> {
+    match next_card_id_on_disk(kando_dir) {
+        Some(current) if current < at_least => set_next_card_id(kando_dir, at_least),
+        _ => Ok(()),
+    }
+}
+
+/// Move a card file to `to` and give the card the id `new_id`. Only the `id`
+/// line of the frontmatter changes. Returns the card's title.
+pub(crate) fn renumber_card_file(from: &Path, to: &Path, new_id: &str) -> std::io::Result<String> {
+    let content = fs::read_to_string(from)?;
+    let invalid = |reason: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {reason}", from.display()),
+        )
+    };
+    let (frontmatter, _) = parse_frontmatter(&content).ok_or_else(|| invalid("no frontmatter"))?;
+    let title = parse_toml_lenient::<toml::Table>(&frontmatter)
+        .ok()
+        .and_then(|t| t.get("title").and_then(|v| v.as_str()).map(str::to_string))
+        .unwrap_or_default();
+
+    let mut changed = false;
+    let mut fences = 0;
+    let lines: Vec<String> = content
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.trim_end().trim_start_matches('\u{feff}') == "---" {
+                fences += 1;
+            }
+            let key = line.strip_prefix("id");
+            if !changed && fences == 1 && key.is_some_and(|rest| rest.trim_start().starts_with('=')) {
+                changed = true;
+                let ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+                format!("id = {}{ending}", toml_string(new_id))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !changed {
+        return Err(invalid("no id line"));
+    }
+    if to.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        ));
+    }
+    write_atomic(to, &lines.concat())?;
+    fs::remove_file(from)?;
+    Ok(title)
 }
 
 /// True when `path` is the leftover file of a card that now lives in another
@@ -1025,35 +1121,58 @@ pub fn trash_card(
     Ok(entry)
 }
 
-/// Restore a card from `trash/` back to a column directory.
-/// Removes the entry from `_meta.toml`.
+/// True when some column holds a card file named after `card_id`.
+fn id_is_on_the_board(kando_dir: &Path, card_id: &str) -> Result<bool, StorageError> {
+    let columns = kando_dir.join("columns");
+    if !columns.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(columns)? {
+        if entry?.path().join(format!("{card_id}.md")).is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Restore a card from `trash/` back to a column directory and remove its
+/// entry from `_meta.toml`. Returns the id the card has on the board.
+///
+/// That is its old id unless a card on the board has taken it in the
+/// meantime. Then the restored card gets the next free id, because two
+/// cards with one id would hide one of them.
 pub fn restore_card(
     kando_dir: &Path,
     card_id: &str,
     target_col_slug: &str,
-) -> Result<(), StorageError> {
+) -> Result<String, StorageError> {
     let src = trash_dir(kando_dir).join(format!("{card_id}.md"));
     let dst_dir = kando_dir.join("columns").join(target_col_slug);
-    let dst = dst_dir.join(format!("{card_id}.md"));
-    if dst.exists() {
-        return Err(StorageError::Io(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("card file {} already exists", dst.display()),
-        )));
-    }
     let mut meta = load_trash_meta_for_write(kando_dir)?;
-    fs::create_dir_all(&dst_dir)?;
 
-    if fs::rename(&src, &dst).is_err() {
-        fs::copy(&src, &dst)?;
-        fs::remove_file(&src)?;
-    }
+    let restored_id = if id_is_on_the_board(kando_dir, card_id)? {
+        let next = load_board_report(kando_dir)?.0.next_card_id;
+        let new_id = next.to_string();
+        fs::create_dir_all(&dst_dir)?;
+        let title = renumber_card_file(&src, &dst_dir.join(format!("{new_id}.md")), &new_id)?;
+        raise_next_card_id(kando_dir, next.saturating_add(1))?;
+        log_activity(kando_dir, "renumber", &new_id, &title, &[("from", card_id)]);
+        new_id
+    } else {
+        fs::create_dir_all(&dst_dir)?;
+        let dst = dst_dir.join(format!("{card_id}.md"));
+        if fs::rename(&src, &dst).is_err() {
+            fs::copy(&src, &dst)?;
+            fs::remove_file(&src)?;
+        }
+        card_id.to_string()
+    };
 
     // Remove from _meta.toml
     meta.entries.retain(|e| e.id != card_id);
     save_trash_meta(kando_dir, &meta)?;
 
-    Ok(())
+    Ok(restored_id)
 }
 
 /// Load all trash entries from `_meta.toml`.
@@ -1116,6 +1235,21 @@ fn load_trash_meta_for_write(kando_dir: &Path) -> Result<TrashMeta, StorageError
     }
 }
 
+/// Give the trash entry for card `old_id` the id `new_id`. The card file
+/// itself is moved by `renumber_card_file`.
+pub(crate) fn renumber_trash_entry(kando_dir: &Path, old_id: &str, new_id: &str) -> Result<(), StorageError> {
+    let mut meta = load_trash_meta_for_write(kando_dir)?;
+    let mut changed = false;
+    for entry in meta.entries.iter_mut().filter(|e| e.id == old_id) {
+        entry.id = new_id.to_string();
+        changed = true;
+    }
+    if changed {
+        save_trash_meta(kando_dir, &meta)?;
+    }
+    Ok(())
+}
+
 /// Internal: write trash metadata to disk.
 fn save_trash_meta(kando_dir: &Path, meta: &TrashMeta) -> Result<(), StorageError> {
     let dir = trash_dir(kando_dir);
@@ -1171,6 +1305,17 @@ pub fn append_activity(
 ) {
     let _ = try_append_activity(kando_dir, action, card_id, card_title, extras);
     super::hooks::fire_hook(kando_dir, action, card_id, card_title, extras);
+}
+
+/// Add a line to the activity log without running a hook for it.
+pub(crate) fn log_activity(
+    kando_dir: &Path,
+    action: &str,
+    card_id: &str,
+    card_title: &str,
+    extras: &[(&str, &str)],
+) {
+    let _ = try_append_activity(kando_dir, action, card_id, card_title, extras);
 }
 
 fn try_append_activity(
@@ -2025,6 +2170,64 @@ mod tests {
     }
 
     // ── parse_frontmatter edge cases ──
+
+    #[test]
+    fn renumbering_a_card_without_an_id_line_leaves_its_body_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("2.md");
+        let content = "---\ntitle = \"No id\"\n---\n\nid = \"2\"\n";
+        fs::write(&from, content).unwrap();
+
+        let result = renumber_card_file(&from, &dir.path().join("3.md"), "3");
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&from).unwrap(), content);
+        assert!(!dir.path().join("3.md").exists());
+    }
+
+    #[test]
+    fn renumbering_a_card_does_not_overwrite_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("2.md");
+        let to = dir.path().join("3.md");
+        fs::write(&from, "---\nid = \"2\"\ntitle = \"Two\"\n---\n").unwrap();
+        fs::write(&to, "taken").unwrap();
+
+        assert!(renumber_card_file(&from, &to, "3").is_err());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "taken");
+        assert!(from.exists());
+    }
+
+    #[test]
+    fn renumbering_keeps_windows_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("2.md");
+        let to = dir.path().join("3.md");
+        fs::write(&from, "---\r\nid = \"2\"\r\ntitle = \"Two\"\r\n---\r\n").unwrap();
+
+        assert_eq!(renumber_card_file(&from, &to, "3").unwrap(), "Two");
+        assert_eq!(
+            fs::read_to_string(&to).unwrap(),
+            "---\r\nid = \"3\"\r\ntitle = \"Two\"\r\n---\r\n"
+        );
+    }
+
+    #[test]
+    fn setting_the_next_card_id_changes_only_that_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = "[board]\nname = \"B\"\n  next_card_id=4\r\nother = 1\n";
+        fs::write(dir.path().join("config.toml"), config).unwrap();
+
+        set_next_card_id(dir.path(), 9).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            "[board]\nname = \"B\"\nnext_card_id = 9\r\nother = 1\n"
+        );
+        // No file, no error and no new file.
+        let empty = tempfile::tempdir().unwrap();
+        set_next_card_id(empty.path(), 9).unwrap();
+        assert!(!empty.path().join("config.toml").exists());
+    }
 
     #[test]
     fn parse_frontmatter_empty_returns_none() {
@@ -4066,16 +4269,52 @@ mod tests {
     }
 
     #[test]
-    fn restore_card_refuses_to_overwrite_existing_card() {
+    fn restoring_a_card_whose_id_was_taken_gives_it_the_next_free_id() {
         let (_dir, kando_dir) = board_with_one_card("Original");
         trash_card(&kando_dir, "backlog", "1", "Original").unwrap();
         write_card_file(&kando_dir, "backlog", "1.md", "1", "Newer card with the same id");
         let before = fs::read_to_string(kando_dir.join("columns/backlog/1.md")).unwrap();
 
-        assert!(restore_card(&kando_dir, "1", "backlog").is_err());
+        assert_eq!(restore_card(&kando_dir, "1", "backlog").unwrap(), "2");
+
         assert_eq!(fs::read_to_string(kando_dir.join("columns/backlog/1.md")).unwrap(), before);
-        assert!(kando_dir.join("trash/1.md").exists());
-        assert_eq!(load_trash(&kando_dir).len(), 1);
+        assert!(!kando_dir.join("trash/1.md").exists());
+        assert!(load_trash(&kando_dir).is_empty());
+        let board = load_board(&kando_dir).unwrap();
+        let cards: Vec<(&str, &str)> = board.columns[0]
+            .cards
+            .iter()
+            .map(|c| (c.id.as_str(), c.title.as_str()))
+            .collect();
+        assert!(cards.contains(&("1", "Newer card with the same id")), "{cards:?}");
+        assert!(cards.contains(&("2", "Original")), "{cards:?}");
+        assert_eq!(cards.len(), 2);
+        // The next new card does not get the id just handed out.
+        assert_eq!(next_card_id_on_disk(&kando_dir), Some(3));
+        let log = fs::read_to_string(kando_dir.join("activity.log")).unwrap();
+        assert!(log.contains(r#""action":"renumber","id":"2","title":"Original","from":"1""#), "{log}");
+    }
+
+    #[test]
+    fn restoring_a_card_whose_id_sits_in_another_column_renumbers_it_too() {
+        let (_dir, kando_dir) = board_with_one_card("Original");
+        trash_card(&kando_dir, "backlog", "1", "Original").unwrap();
+        write_card_file(&kando_dir, "done", "1.md", "1", "Other card");
+
+        assert_eq!(restore_card(&kando_dir, "1", "backlog").unwrap(), "2");
+        assert!(kando_dir.join("columns/done/1.md").exists());
+        assert!(kando_dir.join("columns/backlog/2.md").exists());
+        assert!(!kando_dir.join("columns/backlog/1.md").exists());
+    }
+
+    #[test]
+    fn restoring_a_card_whose_id_is_free_keeps_the_id() {
+        let (_dir, kando_dir) = board_with_one_card("Original");
+        trash_card(&kando_dir, "backlog", "1", "Original").unwrap();
+
+        assert_eq!(restore_card(&kando_dir, "1", "backlog").unwrap(), "1");
+        assert!(kando_dir.join("columns/backlog/1.md").exists());
+        assert!(!kando_dir.join("activity.log").exists());
     }
 
     #[test]

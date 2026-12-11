@@ -159,7 +159,12 @@ fn build_center_zone<'a>(state: &'a AppState, avail_width: usize) -> Vec<Span<'a
 
         if notif_width >= avail_width {
             // Notification wider than available, so just show it truncated
-            let truncated: String = notif.chars().take(avail_width).collect();
+            // The last two cells mark the cut and keep the text off whatever
+            // comes next on the line.
+            let mut truncated: String = notif.chars().take(avail_width.saturating_sub(2)).collect();
+            if avail_width >= 2 {
+                truncated.push_str("\u{2026} ");
+            }
             return vec![Span::styled(truncated, Style::default().fg(color))];
         }
 
@@ -273,6 +278,19 @@ mod tests {
 
     fn buf(input: &str, cursor: usize) -> TextBuffer {
         TextBuffer { input: input.to_string(), cursor }
+    }
+
+    #[test]
+    fn a_note_too_long_for_the_line_is_cut_with_a_mark_and_a_gap() {
+        let mut state = AppState::new();
+        state.notify("0123456789");
+        let spans = build_center_zone(&state, 6);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].content.as_ref(), "0123\u{2026} ");
+
+        let spans = build_center_zone(&state, 11);
+        let line: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(line, "0123456789 ");
     }
 
     #[test]
@@ -417,6 +435,7 @@ mod tests {
             network_limit: None,
             push_limit: None,
             gave_up_at: None,
+            renumbered: Vec::new(),
         });
         let spans = build_right_zone(&state, "board");
         // board name, space, sync icon, trailing space
@@ -439,6 +458,7 @@ mod tests {
             network_limit: None,
             push_limit: None,
             gave_up_at: None,
+            renumbered: Vec::new(),
         });
         let spans = build_right_zone(&state, "board");
         let icons = super::super::theme::icons(false);
@@ -552,6 +572,7 @@ mod tests {
             network_limit: None,
             push_limit: None,
             gave_up_at: None,
+            renumbered: Vec::new(),
         });
         let spans = build_right_zone(&state, "my-project");
         assert_eq!(spans.len(), 5);

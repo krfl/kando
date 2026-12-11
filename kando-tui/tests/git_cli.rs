@@ -738,3 +738,174 @@ fn a_board_whose_remote_went_quiet_still_works_offline() {
     // give up on the remote once.
     assert!(started.elapsed() < QUICKLY, "the four commands took {:?}", started.elapsed());
 }
+
+#[test]
+fn a_card_added_offline_under_a_taken_id_gets_a_new_one_on_the_next_command() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+    assert_ok(&sb.kando(&work, &["add", "first"]), "add first");
+
+    // A second machine: its own checkout and its own cache.
+    let other = sb.root().join("other");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "other"]);
+    let other_cache = sb.root().join("other-cache");
+    let other_cache = other_cache.to_string_lossy();
+    assert_ok(&sb.kando_with_cache_dir(&other, &other_cache, &["init", "--git"]), "other init");
+
+    // We add a card while the remote is out of reach, and the other machine
+    // adds one in the meantime. Both get id 2.
+    let away = sb.root().join("remote-away.git");
+    std::fs::rename(&remote, &away).unwrap();
+    let out = sb.kando(&work, &["add", "mine"]);
+    assert_ok(&out, "add mine");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Created 2: mine"));
+    std::fs::rename(&away, &remote).unwrap();
+    let out = sb.kando_with_cache_dir(&other, &other_cache, &["add", "theirs"]);
+    assert_ok(&out, "add theirs");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Created 2: theirs"));
+
+    // The next command here says what happened and shows both cards.
+    let out = sb.kando(&work, &["list", "--json"]);
+    assert_ok(&out, "list");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Your card 2 \"mine\" is now card 3, because the remote already had a card 2."),
+        "{stderr}"
+    );
+    let cards: serde_json::Value = serde_json::from_slice(&out.stdout).expect("list --json is not JSON");
+    let listed: Vec<(String, String)> = cards
+        .as_array()
+        .expect("an array of cards")
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap().to_string(), c["title"].as_str().unwrap().to_string()))
+        .collect();
+    for card in [("1", "first"), ("2", "theirs"), ("3", "mine")] {
+        assert!(listed.contains(&(card.0.to_string(), card.1.to_string())), "{listed:?}");
+    }
+    assert_eq!(listed.len(), 3, "{listed:?}");
+
+    // It is said once, and the card goes out with the next sync.
+    let out = sb.kando(&work, &["sync"]);
+    assert_ok(&out, "sync");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("is now card"));
+    assert_eq!(
+        cards_on_remote(&sb, &remote),
+        [1, 2, 3].map(|id| format!(".kando/columns/backlog/{id}.md"))
+    );
+
+    // The card that had synced keeps its number on the machine it came from,
+    // and nobody there is told anything.
+    let out = sb.kando_with_cache_dir(&other, &other_cache, &["show", "2"]);
+    assert_ok(&out, "other show 2");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("theirs"), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("is now card"), "{out:?}");
+
+    // A new card on either machine gets a fresh id.
+    let out = sb.kando_with_cache_dir(&other, &other_cache, &["add", "next"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Created 4: next"), "{out:?}");
+}
+
+#[test]
+fn kando_sync_says_which_card_got_a_new_id() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+    assert_ok(&sb.kando(&work, &["add", "first"]), "add first");
+
+    let other = sb.root().join("other");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "other"]);
+    let other_cache = sb.root().join("other-cache");
+    let other_cache = other_cache.to_string_lossy();
+    assert_ok(&sb.kando_with_cache_dir(&other, &other_cache, &["init", "--git"]), "other init");
+
+    let away = sb.root().join("remote-away.git");
+    std::fs::rename(&remote, &away).unwrap();
+    assert_ok(&sb.kando(&work, &["add", "mine"]), "add mine");
+    std::fs::rename(&away, &remote).unwrap();
+    assert_ok(&sb.kando_with_cache_dir(&other, &other_cache, &["add", "theirs"]), "add theirs");
+
+    let out = sb.kando(&work, &["sync"]);
+    assert_ok(&out, "sync");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Your card 2 \"mine\" is now card 3, because the remote already had a card 2."),
+        "{stderr}"
+    );
+    assert_eq!(
+        cards_on_remote(&sb, &remote),
+        [1, 2, 3].map(|id| format!(".kando/columns/backlog/{id}.md"))
+    );
+}
+
+#[test]
+fn restoring_a_card_whose_id_is_taken_says_the_new_id() {
+    let sb = Sandbox::new();
+    let (_remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init"]), "init");
+    assert_ok(&sb.kando(&work, &["add", "first"]), "add first");
+    assert_ok(&sb.kando(&work, &["add", "gone"]), "add gone");
+    assert_ok(&sb.kando(&work, &["delete", "2"]), "delete 2");
+
+    // Another card 2 turns up, as it can when a board is copied or merged by hand.
+    let backlog = work.join(".kando/columns/backlog");
+    let first = std::fs::read_to_string(backlog.join("1.md")).unwrap();
+    let newcomer = first.replace("id = \"1\"", "id = \"2\"").replace("first", "newcomer");
+    std::fs::write(backlog.join("2.md"), newcomer).unwrap();
+
+    let out = sb.kando(&work, &["trash", "restore", "2"]);
+    assert_ok(&out, "trash restore");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Card 2 is now card 3, because the board already has a card 2."),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Restored 3"), "{stdout}");
+
+    let out = sb.kando(&work, &["show", "3"]);
+    assert_ok(&out, "show 3");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("gone"));
+    let out = sb.kando(&work, &["show", "2"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("newcomer"));
+}
+
+#[test]
+fn a_command_naming_an_id_that_was_just_renumbered_stops() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+    assert_ok(&sb.kando(&work, &["add", "first"]), "add first");
+
+    let other = sb.root().join("other");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "other"]);
+    let other_cache = sb.root().join("other-cache");
+    let other_cache = other_cache.to_string_lossy();
+    assert_ok(&sb.kando_with_cache_dir(&other, &other_cache, &["init", "--git"]), "other init");
+
+    let away = sb.root().join("remote-away.git");
+    std::fs::rename(&remote, &away).unwrap();
+    assert_ok(&sb.kando(&work, &["add", "mine"]), "add mine");
+    std::fs::rename(&away, &remote).unwrap();
+    assert_ok(&sb.kando_with_cache_dir(&other, &other_cache, &["add", "theirs"]), "add theirs");
+
+    // Card 2 was ours when this was typed. By now it is the other machine's.
+    let out = sb.kando(&work, &["delete", "2"]);
+    assert!(!out.status.success(), "delete 2 went through: {out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Your card 2 \"mine\" is now card 3"), "{stderr}");
+    assert!(
+        stderr.contains("Card 2 got the new id 3 in this sync, so nothing was done. Run the command again with the id you mean."),
+        "{stderr}"
+    );
+
+    // Both cards are still there, and the same command now means card 2.
+    let out = sb.kando(&work, &["show", "2"]);
+    assert_ok(&out, "show 2");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("theirs"));
+    let out = sb.kando(&work, &["delete", "3"]);
+    assert_ok(&out, "delete 3");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("mine"), "{out:?}");
+}
+
