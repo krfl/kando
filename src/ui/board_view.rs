@@ -12,8 +12,8 @@ use ratatui::Frame;
 
 use super::theme::{self, Icons, Theme};
 use crate::app::AppState;
-use kando_core::board::age::{format_age, staleness, Staleness};
-use kando_core::board::{Board, Card};
+use kando::board::age::{format_age, staleness, Staleness};
+use kando::board::{Board, Card};
 use chrono::{DateTime, Utc};
 
 /// Total display width of an icon list, including one-space separators between items.
@@ -89,7 +89,7 @@ const SCROLLBAR_RESERVE: u16 = 2;
 pub fn render_board(f: &mut Frame, area: Rect, board: &Board, state: &AppState, now: DateTime<Utc>) {
 
     // Filter visible columns
-    let visible_columns: Vec<(usize, &kando_core::board::Column)> = board
+    let visible_columns: Vec<(usize, &kando::board::Column)> = board
         .columns
         .iter()
         .enumerate()
@@ -137,10 +137,10 @@ pub fn render_board(f: &mut Frame, area: Rect, board: &Board, state: &AppState, 
 fn render_column(
     f: &mut Frame,
     area: Rect,
-    col: &kando_core::board::Column,
+    col: &kando::board::Column,
     is_focused: bool,
     state: &AppState,
-    policies: &kando_core::board::Policies,
+    policies: &kando::board::Policies,
     now: chrono::DateTime<Utc>,
     matcher: &SkimMatcherV2,
     icons: &Icons,
@@ -151,7 +151,7 @@ fn render_column(
         .iter()
         .enumerate()
         .filter(|(_, card)| {
-            kando_core::board::card_is_visible(
+            kando::board::card_is_visible(
                 card,
                 state.active_filter.as_deref(),
                 &state.active_tag_filters,
@@ -340,7 +340,7 @@ fn render_compact_card(
     card: &Card,
     is_selected: bool,
     is_col_focused: bool,
-    policies: &kando_core::board::Policies,
+    policies: &kando::board::Policies,
     now: chrono::DateTime<Utc>,
     icons: &Icons,
 ) {
@@ -480,7 +480,7 @@ fn render_card(
     card: &Card,
     is_selected: bool,
     is_col_focused: bool,
-    policies: &kando_core::board::Policies,
+    policies: &kando::board::Policies,
     now: chrono::DateTime<Utc>,
     icons: &Icons,
 ) {
@@ -647,7 +647,7 @@ fn render_card(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kando_core::board::{Board, Column, Policies};
+    use kando::board::{Board, Column, Policies};
     use ratatui::buffer::Buffer;
 
     fn s() -> Style { Style::default() }
@@ -1370,7 +1370,7 @@ mod tests {
         // The regression that started this: DIM became Color::Reset, so unfocused
         // cards rendered at full brightness. Read the painted cell, not the helper.
         let mut board = board_with("Backlog", 1);
-        board.columns.push(kando_core::board::Column {
+        board.columns.push(kando::board::Column {
             slug: "done".into(),
             name: "Done".into(),
             order: 1,

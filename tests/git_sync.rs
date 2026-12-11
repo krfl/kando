@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Once, OnceLock};
 
-use kando_core::board::sync::{
+use kando::board::sync::{
     commit_and_push, commit_and_push_shadow, init_shadow, init_shadow_for_gitsync, pull,
     pull_shadow, push_pending, shadow_dir_for, PushOutcome, SyncError, SyncStatus,
 };
@@ -196,7 +196,7 @@ fn card_path(root: &Path, column: &str, id: &str) -> PathBuf {
 }
 
 /// Start a shadow clone for `fixture`, with an identity and a cleanup guard.
-fn shadow_for(fixture: &Fixture, branch: &str) -> (kando_core::board::sync::SyncState, ShadowGuard) {
+fn shadow_for(fixture: &Fixture, branch: &str) -> (kando::board::sync::SyncState, ShadowGuard) {
     let state = init_shadow(&fixture.kando_dir(), branch).expect("init_shadow failed");
     let guard = ShadowGuard(state.shadow_path.clone());
     set_identity(&state.shadow_path);
@@ -536,7 +536,7 @@ fn a_failed_push_is_reported_as_a_failure() {
 fn gitsync_shadow_for(
     fixture: &Fixture,
     branch: &str,
-) -> (kando_core::board::sync::SyncState, ShadowGuard) {
+) -> (kando::board::sync::SyncState, ShadowGuard) {
     let state = init_shadow_for_gitsync(&fixture.work, branch).expect("init_shadow_for_gitsync");
     let guard = ShadowGuard(state.shadow_path.clone());
     set_identity(&state.shadow_path);
@@ -952,7 +952,7 @@ fn local_toml_survives_the_first_pull_on_a_fresh_shadow() {
 /// fail.
 #[test]
 fn the_lock_file_stays_out_of_a_sync() {
-    use kando_core::{BoardContext, BoardMode};
+    use kando::{BoardContext, BoardMode};
 
     let f = fixture("kando", true);
     let ctx = BoardContext {
@@ -983,7 +983,7 @@ fn the_lock_file_stays_out_of_a_sync() {
 /// would commit a board that is only half copied in.
 #[test]
 fn a_local_board_waits_for_the_shadow_clone_it_shares() {
-    use kando_core::{BoardContext, BoardMode};
+    use kando::{BoardContext, BoardMode};
 
     let f = fixture("kando", true);
     let (mut state, _guard) = shadow_for(&f, "kando");
@@ -1324,8 +1324,8 @@ fn next_card_id(kando_dir: &Path) -> u32 {
     line.split('=').nth(1).unwrap().trim().parse().unwrap()
 }
 
-fn renumbered(from: &str, to: &str, title: &str) -> kando_core::board::sync::Renumbered {
-    kando_core::board::sync::Renumbered { from: from.into(), to: to.into(), title: title.into() }
+fn renumbered(from: &str, to: &str, title: &str) -> kando::board::sync::Renumbered {
+    kando::board::sync::Renumbered { from: from.into(), to: to.into(), title: title.into() }
 }
 
 #[test]
@@ -1557,7 +1557,7 @@ fn a_local_board_gets_both_cards_after_an_id_clash() {
 
 #[test]
 fn the_notice_names_every_renumbered_card() {
-    use kando_core::board::sync::{renumbered_notice, renumbered_short_notice};
+    use kando::board::sync::{renumbered_notice, renumbered_short_notice};
     assert_eq!(renumbered_short_notice(&[]), None);
     assert_eq!(renumbered_short_notice(&[renumbered("2", "3", "Mine")]).unwrap(), "Renumbered: 2 to 3");
     assert_eq!(
@@ -1697,13 +1697,13 @@ fn a_card_made_and_deleted_here_gets_a_new_id_in_the_trash() {
     assert_eq!(state.renumbered, vec![renumbered("2", "3", "Mine")]);
     assert!(!board.join("trash/2.md").exists());
     assert_eq!(id_of(&board.join("trash/3.md")), "3");
-    let trash = kando_core::board::storage::load_trash(&board);
+    let trash = kando::board::storage::load_trash(&board);
     assert_eq!(trash.len(), 1);
     assert_eq!((trash[0].id.as_str(), trash[0].title.as_str()), ("3", "Mine"));
     assert_shadow_is_clean(&state.shadow_path);
 
     // It can come back without getting in the way of the other card 2.
-    kando_core::board::storage::restore_card(&board, "3", "backlog").unwrap();
+    kando::board::storage::restore_card(&board, "3", "backlog").unwrap();
     assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "2")), "Theirs");
     assert_eq!(title_of(&card_path(&state.shadow_path, "backlog", "3")), "Mine");
 }
@@ -1818,7 +1818,7 @@ fn only_the_clashing_card_changes_in_the_trash_list() {
 
     assert_eq!(pull_shadow(&mut state), SyncStatus::Updated, "{:?}", state.last_error);
     assert_eq!(state.renumbered, vec![renumbered("2", "8", "Mine")]);
-    let mut trash: Vec<(String, String)> = kando_core::board::storage::load_trash(&board)
+    let mut trash: Vec<(String, String)> = kando::board::storage::load_trash(&board)
         .into_iter()
         .map(|e| (e.id, e.title))
         .collect();

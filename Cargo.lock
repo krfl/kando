@@ -811,13 +811,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "kando-core"
-version = "1.2.2"
+name = "kando"
+version = "2.0.0-dev"
 dependencies = [
  "chrono",
+ "clap",
+ "color-eyre",
+ "crossterm",
  "dirs",
  "fs4",
  "fuzzy-matcher",
+ "ratatui",
  "rustix",
  "serde",
  "serde_json",
@@ -825,23 +829,6 @@ dependencies = [
  "thiserror 2.0.18",
  "toml",
  "unicode-normalization",
-]
-
-[[package]]
-name = "kando-tui"
-version = "1.2.3"
-dependencies = [
- "chrono",
- "clap",
- "color-eyre",
- "crossterm",
- "fuzzy-matcher",
- "kando-core",
- "ratatui",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
  "unicode-segmentation",
  "unicode-width",
 ]

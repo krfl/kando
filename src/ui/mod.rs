@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::AppState;
-use kando_core::board::Board;
+use kando::board::Board;
 
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 10;
@@ -134,7 +134,7 @@ pub fn render(f: &mut Frame, board: &Board, state: &mut AppState, now: DateTime<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kando_core::board::{Column, Policies};
+    use kando::board::{Column, Policies};
 
     fn help_board() -> Board {
         Board {
@@ -150,7 +150,7 @@ mod tests {
                 order: 0,
                 wip_limit: None,
                 hidden: false,
-                cards: vec![kando_core::Card::new("0100".into(), "Card".into())],
+                cards: vec![kando::Card::new("0100".into(), "Card".into())],
             }],
         }
     }

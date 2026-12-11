@@ -22,7 +22,7 @@ Your board is plain text. Cards are Markdown files with TOML frontmatter, column
 cargo install kando-tui
 
 # Or install from source
-cargo install --path kando-tui
+cargo install --path .
 
 # Create a new board in your project folder
 kando init

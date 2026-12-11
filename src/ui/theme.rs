@@ -1,6 +1,6 @@
 use ratatui::style::{Color, Modifier, Style};
 
-use kando_core::board::Priority;
+use kando::board::Priority;
 
 /// Icon set for Kando glyphs.
 ///

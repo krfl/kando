@@ -104,7 +104,7 @@
 
           kando-clippy = craneLib.cargoClippy (commonArgs // {
             inherit cargoArtifacts;
-            cargoClippyExtraArgs = "--workspace -- -D warnings";
+            cargoClippyExtraArgs = "-- -D warnings";
           });
 
           kando-tests = craneLib.cargoTest (commonArgs // {
