@@ -1022,8 +1022,9 @@ pub struct BoardSection {
     /// Git branch to sync with. None = no sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_branch: Option<String>,
-    /// Use Nerd Font glyphs instead of ASCII icons.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Use Nerd Font glyphs instead of ASCII icons. Written when it is off
+    /// as well, so the switch can be seen in the file.
+    #[serde(default)]
     pub nerd_font: bool,
     /// When the board was created (ISO-8601 string).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2546,6 +2547,35 @@ mod tests {
         assert!(!config.contains("auto_close_days"));
         fs::write(&path, config).unwrap();
         assert_eq!(load_board(&kando_dir).unwrap().policies.auto_close_days, 0);
+    }
+
+    #[test]
+    fn a_new_board_shows_the_nerd_font_switch_in_its_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let kando_dir = init_board(dir.path(), "Test", None).unwrap();
+        let config = fs::read_to_string(kando_dir.join("config.toml")).unwrap();
+        assert!(config.contains("nerd_font = false"), "{config}");
+        // It belongs to the board, so it has to come before the policies.
+        assert!(config.find("nerd_font").unwrap() < config.find("[board.policies]").unwrap(), "{config}");
+    }
+
+    #[test]
+    fn a_config_from_before_the_nerd_font_switch_was_written_gets_it_on_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let kando_dir = init_board(dir.path(), "Test", None).unwrap();
+        let path = kando_dir.join("config.toml");
+        let old: String = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("nerd_font"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&path, old).unwrap();
+
+        let board = load_board(&kando_dir).unwrap();
+        assert!(!board.nerd_font);
+        save_board(&kando_dir, &board).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("nerd_font = false"));
     }
 
     #[test]
