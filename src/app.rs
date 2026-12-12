@@ -1202,8 +1202,25 @@ const SYNCING_NOTICE: &str = "Syncing with the remote...";
 /// Shown when a board that synced the kando 1.x way is opened.
 const OLD_SYNC_NOTICE: &str = "Not synced: this board uses the old sync setup. Run `kando migrate`.";
 
+/// Shown when the board is on a file system that cannot lock files, a
+/// network folder for example. The command line says the same on stderr,
+/// but the TUI covers that up.
+const NO_LOCK_NOTICE: &str = "No file locks here: changes made at the same moment can be lost.";
+
+/// What the status bar says when the board opens, if anything. There is
+/// room for one line, and a board that is not synced matters more.
+fn startup_notice(old_sync_setup: bool, startup_lock: Option<&BoardLock>) -> Option<&'static str> {
+    if old_sync_setup {
+        Some(OLD_SYNC_NOTICE)
+    } else if startup_lock.is_some_and(BoardLock::locks_nothing) {
+        Some(NO_LOCK_NOTICE)
+    } else {
+        None
+    }
+}
+
 /// Long enough to notice it and read it.
-const OLD_SYNC_NOTICE_STAYS: Duration = Duration::from_secs(30);
+const STARTUP_NOTICE_STAYS: Duration = Duration::from_secs(30);
 
 /// Put one line in the middle of the screen. Starting up talks to the remote
 /// before there is a board to draw, and without this the screen stays blank
@@ -1306,9 +1323,10 @@ where
 
     // A board in the working tree that still names a sync branch synced the
     // kando 1.x way. It opens, but nothing is synced until it is moved.
-    if !ctx.is_git_sync() && board.sync_branch.is_some() {
-        state.notify_error(OLD_SYNC_NOTICE);
-        state.notification_expires = Some(Instant::now() + OLD_SYNC_NOTICE_STAYS);
+    let old_sync_setup = !ctx.is_git_sync() && board.sync_branch.is_some();
+    if let Some(notice) = startup_notice(old_sync_setup, startup_lock.as_ref()) {
+        state.notify_error(notice);
+        state.notification_expires = Some(Instant::now() + STARTUP_NOTICE_STAYS);
     }
 
     // Run auto-close on startup. It saves the whole board, so first pick up
@@ -9699,6 +9717,24 @@ mod tests {
     const SHORT_WAIT: Duration = Duration::from_millis(60);
 
     /// `watched_board` with the lock in use, as in the running app.
+    #[test]
+    fn opening_a_board_on_a_file_system_without_locks_says_so() {
+        let no_locks = BoardLock::that_locks_nothing();
+        assert_eq!(startup_notice(false, Some(&no_locks)), Some(NO_LOCK_NOTICE));
+        // One line fits, and a board that is not synced matters more.
+        assert_eq!(startup_notice(true, Some(&no_locks)), Some(OLD_SYNC_NOTICE));
+        assert!(NO_LOCK_NOTICE.chars().count() <= 70, "must fit in an 80 column status bar");
+    }
+
+    #[test]
+    fn opening_a_board_that_can_be_locked_says_nothing() {
+        let (_dir, ctx, _board, _state) = locking_board();
+        let lock = ctx.lock(SHORT_WAIT).unwrap();
+        assert_eq!(startup_notice(false, Some(&lock)), None);
+        // A board that could not be locked at all, one in a read-only folder.
+        assert_eq!(startup_notice(false, None), None);
+    }
+
     fn locking_board() -> (tempfile::TempDir, BoardContext, Board, AppState) {
         let (dir, kando_dir, board, mut state) = watched_board();
         let ctx = local_ctx(&dir, &kando_dir);

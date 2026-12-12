@@ -2089,6 +2089,26 @@ fn cmd_sync_status(cwd: &Path, json: bool) -> color_eyre::Result<()> {
     Ok(())
 }
 
+/// What `kando doctor` says about locking the board. A file system without
+/// locks is not an error: the board works, it is just easier to lose a
+/// change on it.
+fn lock_check(lock: Result<BoardLock, LockError>) -> DoctorCheck {
+    let (passed, message, hint) = match lock {
+        Ok(lock) if lock.locks_nothing() => (
+            true,
+            "This file system cannot lock files".to_string(),
+            Some("One of two changes made at the same moment can be lost".to_string()),
+        ),
+        Ok(_) | Err(LockError::Busy) => (true, "Board can be locked".to_string(), None),
+        Err(LockError::Io(e)) => (
+            false,
+            format!("Board cannot be locked: {e}"),
+            Some("Check that you can write to the board's folder".to_string()),
+        ),
+    };
+    DoctorCheck { name: "lock".into(), passed, message, hint }
+}
+
 fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
     use kando::board::sync;
 
@@ -2104,6 +2124,8 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
     // from subdirectories.
     let resolved = resolve_board(cwd);
     let shared_branch = resolved.as_ref().ok().and_then(shared_branch_of);
+    // Tried without waiting. A board that is busy right now can be locked.
+    let lock_check = resolved.as_ref().ok().map(|ctx| lock_check(ctx.lock(Duration::ZERO)));
     let kando_dir = match resolved.map(|ctx| ctx.kando_dir) {
         Ok(dir) if dir.is_dir() => {
             checks.push(DoctorCheck {
@@ -2235,7 +2257,25 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
         errors += 1;
     }
 
-    // 5. Git sync checks
+    // 5. The lock that makes two kando commands take turns.
+    if let Some(check) = lock_check {
+        if !json {
+            match (&check.hint, check.passed) {
+                (None, _) => println!("  \u{2713} {}", check.message),
+                (Some(hint), passed) => {
+                    let mark = if passed { '\u{2013}' } else { '\u{2717}' };
+                    println!("  {mark} {}", check.message);
+                    println!("    \u{2192} {hint}");
+                }
+            }
+        }
+        if !check.passed {
+            errors += 1;
+        }
+        checks.push(check);
+    }
+
+    // 6. Git sync checks
     if let (None, Some(old)) = (&shared_branch, &board.sync_branch) {
         let message = format!("Board uses the sync setup from kando 1.x (branch: {old}) and is not synced");
         let hint = "Run: kando migrate".to_string();
@@ -6332,6 +6372,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
         assert!(cmd_sync_status(dir.path(), true).is_ok());
+    }
+
+    #[test]
+    fn doctor_says_when_the_file_system_cannot_lock_files_without_counting_it_as_an_issue() {
+        let check = lock_check(Ok(BoardLock::that_locks_nothing()));
+        assert!(check.passed);
+        assert_eq!(check.message, "This file system cannot lock files");
+        assert!(check.hint.is_some_and(|hint| hint.contains("can be lost")));
+    }
+
+    #[test]
+    fn doctor_is_fine_with_a_board_that_is_locked_or_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
+        let ctx = resolve_board(dir.path()).unwrap();
+        let held = ctx.lock(Duration::ZERO);
+        // Asked again while `held` has it, which is what doctor sees when
+        // another kando is at work.
+        let busy = lock_check(ctx.lock(Duration::ZERO));
+        assert!(busy.passed && busy.hint.is_none(), "{}", busy.message);
+        let free = lock_check(held);
+        assert!(free.passed && free.hint.is_none(), "{}", free.message);
+    }
+
+    #[test]
+    fn doctor_counts_a_board_that_cannot_be_locked_as_an_issue() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let check = lock_check(Err(LockError::Io(denied)));
+        assert!(!check.passed);
+        assert!(check.message.starts_with("Board cannot be locked"), "{}", check.message);
     }
 
     #[test]
