@@ -196,7 +196,7 @@ Tags, assignees, column, due, and blocked values are empty strings when unset.
 Kando can sync your board with a git repository, so a team can share one board:
 
 ```sh
-# Initialize with git sync enabled
+# Start a shared board on the branch "kando", or join the one that is there
 kando init --git kando
 
 # Manually sync with remote
@@ -206,14 +206,26 @@ kando sync
 kando sync-status
 ```
 
+If you already have a local board in `.kando/`, the same `kando init --git` shares it with its cards. It refuses when the branch already holds a board, so it never replaces somebody else's. For now a machine keeps one shared board for each git remote.
+
 How it works:
-- Kando creates a "shadow clone" of your git repo in a hidden directory. Set `KANDO_CACHE_DIR` to an absolute path to keep it somewhere else.
+- A shared board is not kept in your working tree. Kando keeps it in a "shadow clone" of your git repo in a hidden directory, on a branch of its own, and puts a small `.kando.toml` file in your project that says which branch. Commit that file so others can join. Set `KANDO_CACHE_DIR` to an absolute path to keep the clone somewhere else.
 - Kando stops waiting for a remote that does not answer. See [When the remote does not answer](#when-the-remote-does-not-answer).
 - **TUI:** Changes are committed and pushed automatically as you work. No manual sync needed.
 - **CLI:** A command that changes the board pulls first and pushes afterwards. `kando sync` does both on its own.
 - When offline, changes are saved locally and synced when you're back online
 - Each team member can work on the same board, and changes merge automatically
 - Two people who each add a card before syncing get the same id. The card that reaches the remote first keeps it, and a number that has synced never changes. The other one gets the next free id when it syncs, and Kando tells you the new id. A command that names the old id in that same sync stops without changing anything, so it cannot land on the other person's card. Ids you wrote down elsewhere, in a card's text or a script, still point at the old number.
+
+### Boards that synced the Kando 1.x way
+
+Kando 1.x could also sync a board that stayed in `.kando/` in the working tree, with `sync_branch` set in its `config.toml`. That setup is no longer synced. Such a board still opens and works on your machine, and Kando tells you to run:
+
+```sh
+kando migrate
+```
+
+This syncs the board one last time the old way, so nothing from either side is lost, and then moves it to the setup described above. If that last sync runs into a conflict, nothing is moved. A copy of the folder as it was is left in `.kando-before-migrate/`. Delete it once you have seen that nothing is missing.
 
 ### When the remote does not answer
 

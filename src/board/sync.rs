@@ -99,6 +99,11 @@ pub enum SyncError {
     NotGitRepo,
     #[error("no remote configured")]
     NoRemote,
+    #[error(
+        "the clone kando keeps for this remote is on branch '{have}', so it cannot be used for branch '{want}'. \
+         kando keeps one board for each remote on a machine."
+    )]
+    WrongBranch { have: String, want: String },
     #[error("git command failed: {0}")]
     GitFailed(String),
     #[error("invalid sync branch name {branch:?}: {reason}")]
@@ -556,7 +561,12 @@ fn validate_branch(branch: &str) -> Result<(), SyncError> {
     }
 }
 
-/// Initialize or validate the shadow clone.
+/// Initialize or validate the shadow clone for a board in the working tree
+/// that syncs to a branch, the way kando 1.x did it.
+///
+/// Such boards are no longer synced. This, [`pull`] and [`commit_and_push`]
+/// are kept for `kando migrate`, which syncs the board one last time before
+/// it moves it.
 pub fn init_shadow(kando_dir: &Path, branch: &str) -> Result<SyncState, SyncError> {
     validate_branch(branch)?;
 
@@ -648,6 +658,11 @@ fn open_shadow(remote_url: &str, branch: &str) -> Result<SyncState, SyncError> {
             let _ = git_cmd(&shadow_path)
                 .args(["branch", "--set-upstream-to", &format!("origin/{branch}"), branch])
                 .output();
+            // The checkout fails when the shadow holds another board's
+            // branch. Going on would commit this board onto that one.
+            if let Some(have) = current_branch(&shadow_path).filter(|have| have != branch) {
+                return Err(SyncError::WrongBranch { have, want: branch.to_string() });
+            }
         }
     } else {
         clone_shadow(remote_url, &shadow_path, branch, network_limit)?;
@@ -728,6 +743,13 @@ fn without_progress(stderr: &[u8]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The branch the shadow is on. `None` when it is on no branch.
+fn current_branch(shadow_path: &Path) -> Option<String> {
+    let out = git_ok(shadow_path, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
+    let branch = out.trim();
+    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 fn clone_shadow(
@@ -1103,6 +1125,53 @@ fn rev_parse_blob(shadow_path: &Path, spec: &str) -> Option<String> {
     (out.status.success() && !hash.is_empty()).then_some(hash)
 }
 
+/// Ask the remote what it has, without changing the board in the shadow.
+/// On failure `last_error` says why.
+pub fn fetch_remote(state: &mut SyncState) -> bool {
+    // Pruning matters: a branch that was deleted on the remote must not look
+    // as if it still held a board.
+    let output =
+        run_network_git(git_cmd(&state.shadow_path).args(["fetch", "--prune", "origin"]), state.network_limit);
+    match command_error(output, "git fetch") {
+        Some(message) => {
+            record_failure(state, message);
+            false
+        }
+        None => {
+            state.online = true;
+            true
+        }
+    }
+}
+
+/// The commit the shadow is on. `None` on a branch without commits.
+pub fn head_commit(state: &SyncState) -> Option<String> {
+    rev_parse(&state.shadow_path, "HEAD")
+}
+
+/// Take the shadow's branch back to `before`, a value from [`head_commit`],
+/// dropping the commits made since and their changes to the board. Used
+/// when a push failed after a board was put in the shadow, so the next try
+/// starts from what the remote has.
+pub fn drop_commits_since(state: &SyncState, before: Option<&str>) -> bool {
+    match before {
+        Some(rev) => git_ok(&state.shadow_path, &["reset", "--hard", rev]).is_ok(),
+        None => {
+            let cleared = git_ok(&state.shadow_path, &["update-ref", "-d", "HEAD"]).is_ok()
+                && git_ok(&state.shadow_path, &["read-tree", "--empty"]).is_ok();
+            let _ = std::fs::remove_dir_all(state.shadow_path.join(".kando"));
+            cleared
+        }
+    }
+}
+
+/// Whether the branch on the remote already holds a board, as of the last
+/// fetch.
+pub fn remote_has_board(state: &SyncState) -> bool {
+    let spec = format!("origin/{}:.kando/config.toml", state.branch);
+    rev_parse_blob(&state.shadow_path, &spec).is_some()
+}
+
 /// Give the planned card files their new ids in the shadow's working tree.
 fn move_clashing_cards(shadow_path: &Path, plan: &ClashPlan) -> std::io::Result<Vec<Renumbered>> {
     let mut done = Vec::new();
@@ -1259,6 +1328,13 @@ fn rebase_around_id_clashes(state: &mut SyncState, ours: &str) -> bool {
 /// Stage `.kando/` in the shadow and commit it. `Ok(true)` when a commit was
 /// made, `Ok(false)` when nothing was staged. On failure `state` says why.
 fn commit_staged(state: &mut SyncState, message: &str) -> Result<bool, ()> {
+    // A shadow that holds no board yet has nothing to commit, and git calls
+    // a path that matches no file an error.
+    if !state.shadow_path.join(".kando").exists()
+        && git_ok(&state.shadow_path, &["ls-files", "--", ".kando"]).is_ok_and(|tracked| tracked.trim().is_empty())
+    {
+        return Ok(false);
+    }
     let add = git_cmd(&state.shadow_path)
         .args(["add", "-A", ".kando/"])
         .output();

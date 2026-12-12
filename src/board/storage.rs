@@ -46,23 +46,20 @@ impl BoardContext {
         matches!(self.mode, BoardMode::GitSync { .. })
     }
 
-    /// Push changes to remote, dispatching based on board mode.
+    /// Commit the board and push it to the remote. A local board has no
+    /// remote, so nothing happens for it.
     pub fn sync_push(&self, ss: &mut crate::board::sync::SyncState, msg: &str) {
-        match &self.mode {
-            BoardMode::GitSync { .. } => {
-                crate::board::sync::commit_and_push_shadow(ss, msg);
-            }
-            BoardMode::Local => {
-                crate::board::sync::commit_and_push(ss, &self.kando_dir, msg);
-            }
+        if self.is_git_sync() {
+            crate::board::sync::commit_and_push_shadow(ss, msg);
         }
     }
 
-    /// Pull changes from remote, dispatching based on board mode.
+    /// Pull changes from the remote. A local board has none to pull.
     pub fn sync_pull(&self, ss: &mut crate::board::sync::SyncState) -> crate::board::sync::SyncStatus {
-        match &self.mode {
-            BoardMode::GitSync { .. } => crate::board::sync::pull_shadow(ss),
-            BoardMode::Local => crate::board::sync::pull(ss, &self.kando_dir),
+        if self.is_git_sync() {
+            crate::board::sync::pull_shadow(ss)
+        } else {
+            crate::board::sync::SyncStatus::AlreadyUpToDate
         }
     }
 }
