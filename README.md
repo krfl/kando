@@ -275,7 +275,7 @@ kando config stale-days 14
 
 ### Auto-Close
 
-Cards that stay untouched beyond a second, longer threshold are automatically moved to a target column (typically Archive). This keeps the board clean without manual housekeeping.
+Kando can move cards that nobody has touched for a long time to a target column, typically Archive. This is off on a new board, so a card stays where you put it. Turn it on by setting a number of days. Setting it to `0` turns it off again.
 
 ```sh
 kando config auto-close-days 60

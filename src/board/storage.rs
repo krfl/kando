@@ -2513,6 +2513,42 @@ mod tests {
     // ── init_board local.toml tests ──
 
     #[test]
+    fn a_new_board_has_auto_close_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let kando_dir = init_board(dir.path(), "Test", None).unwrap();
+        assert_eq!(load_board(&kando_dir).unwrap().policies.auto_close_days, 0);
+        let config = fs::read_to_string(kando_dir.join("config.toml")).unwrap();
+        assert!(config.contains("auto_close_days = 0"), "{config}");
+    }
+
+    #[test]
+    fn a_board_that_asks_for_auto_close_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kando_dir = init_board(dir.path(), "Test", None).unwrap();
+        let path = kando_dir.join("config.toml");
+        // What kando 1.x wrote into every new board.
+        let config = fs::read_to_string(&path).unwrap().replace("auto_close_days = 0", "auto_close_days = 30");
+        fs::write(&path, config).unwrap();
+        assert_eq!(load_board(&kando_dir).unwrap().policies.auto_close_days, 30);
+    }
+
+    #[test]
+    fn a_config_that_does_not_mention_auto_close_has_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let kando_dir = init_board(dir.path(), "Test", None).unwrap();
+        let path = kando_dir.join("config.toml");
+        let config: String = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("auto_close_days"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(!config.contains("auto_close_days"));
+        fs::write(&path, config).unwrap();
+        assert_eq!(load_board(&kando_dir).unwrap().policies.auto_close_days, 0);
+    }
+
+    #[test]
     fn test_init_board_creates_local_toml() {
         let dir = tempfile::tempdir().unwrap();
         init_board(dir.path(), "Test", None).unwrap();

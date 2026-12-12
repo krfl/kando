@@ -9330,10 +9330,25 @@ mod tests {
         let mut card = Card::new("1".into(), "stale".into());
         card.updated = Utc::now() - chrono::Duration::days(90);
         board.columns[0].cards.push(card);
+        // Off on a new board, so the board asks for it.
+        board.policies.auto_close_days = 30;
         save_board(&kando_dir, &board).unwrap();
         let mut state = AppState::new();
         let board = load_initial_board(&mut state, &kando_dir).unwrap();
         (dir, kando_dir, board, state)
+    }
+
+    #[test]
+    fn a_new_board_leaves_a_card_alone_however_long_it_was_untouched() {
+        let (dir, kando_dir, mut board, mut state) = stale_card_board();
+        board.policies = kando::board::Policies::default();
+        save_board(&kando_dir, &board).unwrap();
+        let ctx = local_ctx(&dir, &kando_dir);
+        let before = files_under(&kando_dir);
+
+        assert!(!handle_auto_close(&mut board, &mut state, &ctx).unwrap());
+        assert_eq!(board.columns[0].cards.len(), 1);
+        assert!(files_under(&kando_dir) == before, "auto-close wrote to a board that has it off");
     }
 
     #[test]
