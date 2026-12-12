@@ -227,6 +227,14 @@ kando migrate
 
 This syncs the board one last time the old way, so nothing from either side is lost, and then moves it to the setup described above. If that last sync runs into a conflict, nothing is moved. A copy of the folder as it was is left in `.kando-before-migrate/`. Delete it once you have seen that nothing is missing.
 
+### A board in a shared folder
+
+A local board in a folder that several people open over the network, on a NAS for example, can work, but it is not something Kando is tested on. Sharing through git is the tested way.
+
+Whether it works depends on file locks. Kando locks the board for each change, so that two people changing it at the same moment take turns. Some network folders cannot lock files. Kando still works there and tells you so. You get a warning on the command line, a note in the status bar when the board opens and a line in `kando doctor`. When two changes happen at the same moment, one of them can then be lost. Some network folders say they lock files but only do so on your own machine, and Kando cannot tell.
+
+A folder that a service like Dropbox or iCloud copies between machines is a different thing. Every machine has its own copy there, nothing is locked between them, and two changes at once end up as conflict copies. Do not share a board that way.
+
 ### When the remote does not answer
 
 A connection can die without telling anyone, for example while a laptop sleeps. Kando does not wait forever for a remote that says nothing. How long it waits depends on who is waiting:
@@ -372,7 +380,7 @@ kando config nerd-font on
 
 ### Diagnostics
 
-If something feels off, `kando doctor` takes a look at your board and tells you what's wrong. It checks that your `.kando/` directory exists and is readable, that `config.toml` parses correctly, that every column has a matching directory on disk, and that all your cards loaded without errors. If you have git sync enabled, it goes further: verifying you're in a git repo, that a remote is configured and reachable, that your SSH agent has keys loaded (for SSH remotes), and that the shadow clone is in place. Each check gets a pass/fail with a suggested fix when something is broken.
+If something feels off, `kando doctor` takes a look at your board and tells you what's wrong. It checks that your `.kando/` directory exists and is readable, that `config.toml` parses correctly, that every column has a matching directory on disk and that all your cards loaded without errors. It also checks whether the board can be locked. If you have git sync enabled, it goes further: verifying you're in a git repo, that a remote is configured and reachable, that your SSH agent has keys loaded (for SSH remotes), and that the shadow clone is in place. Each check gets a pass/fail with a suggested fix when something is broken.
 
 ```sh
 kando doctor

@@ -36,6 +36,12 @@ impl BoardLock {
     pub fn locks_nothing(&self) -> bool {
         self.file.is_none()
     }
+
+    /// The lock a file system without locks gives. For tests of what kando
+    /// says about one, since such a file system is hard to come by.
+    pub fn that_locks_nothing() -> Self {
+        BoardLock { file: None }
+    }
 }
 
 impl Drop for BoardLock {
