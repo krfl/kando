@@ -4,7 +4,7 @@ mod term;
 mod ui;
 
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use color_eyre::eyre::{bail, WrapErr};
@@ -205,10 +205,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<HooksAction>,
     },
-    /// Migrate a local git-synced board to shadow-primary storage
+    /// Move a board that synced the kando 1.x way to the current setup
     ///
-    /// Moves .kando/ data to the shadow clone and replaces it with a .kando.toml marker.
-    /// Only works on boards that already have git sync enabled (sync_branch set).
+    /// For a board that lives in .kando/ and has sync_branch set in its config.
+    /// Syncs it one last time, then replaces .kando/ with a .kando.toml marker.
+    /// The board itself is kept in a clone outside the working tree from then on.
     Migrate,
 }
 
@@ -748,6 +749,10 @@ fn print_user_error(error: &color_eyre::Report) {
                 eprintln!("error: {why}.");
                 eprintln!("  Nothing was synced. Try again when it has finished.");
             }
+            kando::board::sync::SyncError::WrongBranch { .. } => {
+                eprintln!("error: {sync_err}");
+                eprintln!("  Nothing was changed.");
+            }
             kando::board::sync::SyncError::InvalidBranch { branch, reason } => {
                 eprintln!("error: {branch:?} cannot be used as a sync branch: {reason}.");
                 eprintln!("  Pick a plain branch name such as \"kando\".");
@@ -940,25 +945,177 @@ fn tell_about_new_ids(sync_state: &mut kando::board::sync::SyncState) {
     }
 }
 
+/// The branch a shared board syncs on. `None` for a local board.
+fn shared_branch_of(ctx: &BoardContext) -> Option<String> {
+    match &ctx.mode {
+        BoardMode::GitSync { branch, .. } => Some(branch.clone()),
+        BoardMode::Local => None,
+    }
+}
+
+/// What to say about a board in the working tree that has `sync_branch` set,
+/// which is how kando 1.x synced before boards moved out of the working tree.
+fn old_sync_setup(branch: &str) -> String {
+    format!(
+        "This board uses the sync setup from kando 1.x (branch '{branch}'), which is no longer synced. \
+         Run `kando migrate` to move it to the current setup. Every card is kept."
+    )
+}
+
+/// Where `kando migrate` keeps a copy of the board as it found it.
+const BEFORE_MIGRATE_DIR: &str = ".kando-before-migrate";
+
+/// Turn the local board in `cwd` into a shared one on `branch`: put it in
+/// the shadow clone, push it, write `.kando.toml` and remove `.kando/`.
+///
+/// With `last_sync`, the board synced to that branch the kando 1.x way. It is
+/// synced that way one last time first, so nothing on either side is lost.
+/// Without it the branch must not hold a board yet.
+///
+/// `.kando/` is only removed once the board has reached the remote.
+fn share_local_board(cwd: &Path, ctx: &BoardContext, branch: &str, last_sync: bool) -> color_eyre::Result<()> {
+    use kando::board::sync::{self, PushOutcome, SyncStatus};
+
+    let local_kando_dir = &ctx.kando_dir;
+    // Nothing else may change either copy of the board while it moves.
+    let local_lock = lock_board(ctx)?;
+    let name = load_board(local_kando_dir)?.name;
+    let backup = free_backup_dir(cwd);
+    let backup_name = backup.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let unchanged = "Nothing was changed here, so you can try again.";
+
+    if last_sync {
+        // On a machine that never synced, the last sync takes the board from
+        // the remote and drops what is here, so keep a copy. An earlier try
+        // may have left one, and the board may have changed since, so each
+        // try gets its own.
+        sync::copy_dir_contents_pub(local_kando_dir, &backup)?;
+        let mut old = sync::init_shadow(local_kando_dir, branch).wrap_err("Failed to initialize sync")?;
+        let status = sync::pull(&mut old, local_kando_dir);
+        tell_about_new_ids(&mut old);
+        let reason = old.last_error.clone().unwrap_or_else(|| "unknown error".to_string());
+        match status {
+            SyncStatus::Updated | SyncStatus::AlreadyUpToDate => {}
+            SyncStatus::Offline => {
+                bail!("Could not reach the remote for a last sync: {reason}\n{unchanged}");
+            }
+            SyncStatus::Conflict => {
+                bail!("{reason}\nThe board was not moved.");
+            }
+        }
+        if sync::commit_and_push(&mut old, local_kando_dir, "Last sync before the move") == PushOutcome::Failed {
+            let reason = old.last_error.as_deref().unwrap_or("unknown error");
+            bail!("The last sync could not be pushed: {reason}\nThe board was not moved.");
+        }
+    }
+
+    let shadow_ctx = BoardContext::for_git_sync(cwd, branch)?;
+    let _shadow_lock = lock_board(&shadow_ctx)?;
+    let shadow_was_there = shadow_ctx.kando_dir.parent().is_some_and(|shadow| shadow.join(".git").exists());
+    let mut sync_state = sync::init_shadow_for_gitsync(cwd, branch)
+        .wrap_err("Failed to initialize shadow clone")?;
+    if !last_sync {
+        if !sync::fetch_remote(&mut sync_state) {
+            let reason = sync_state.last_error.as_deref().unwrap_or("unknown error");
+            bail!("Could not reach the remote: {reason}\n{unchanged}");
+        }
+        if sync::remote_has_board(&sync_state) {
+            // A clone made just now for this try holds the other board. Left
+            // behind, it would be in the way of sharing on another branch.
+            if !shadow_was_there {
+                let _ = std::fs::remove_dir_all(&sync_state.shadow_path);
+            }
+            bail!(
+                "Branch '{branch}' already holds a board, and sharing this one would replace it.\n\
+                 Share this board on another branch with `kando init --git <branch>`,\n\
+                 or remove .kando/ here and run `kando init --git {branch}` to join that board."
+            );
+        }
+    }
+
+    // The whole folder goes over, with the files git ignores, so settings
+    // that are only for this machine come along.
+    let shadow_kando = sync_state.shadow_path.join(".kando");
+    let before = sync::head_commit(&sync_state);
+    let shadow_had_board = shadow_kando.exists();
+    sync::copy_dir_contents_pub(local_kando_dir, &shadow_kando)?;
+    if board_branch_differs(&shadow_kando, branch)? {
+        let mut board = load_board(&shadow_kando)?;
+        board.sync_branch = Some(branch.to_string());
+        save_board(&shadow_kando, &board)?;
+    }
+
+    if sync::commit_and_push_shadow(&mut sync_state, &format!("Share board '{name}'")) == PushOutcome::Failed {
+        let reason = sync_state.last_error.clone().unwrap_or_else(|| "unknown error".to_string());
+        // Take the board out of the shadow again. A commit left there would
+        // go out with a later push, onto whatever the branch holds by then.
+        sync::drop_commits_since(&sync_state, before.as_deref());
+        if !shadow_had_board {
+            // The files git does not track came over too.
+            let _ = std::fs::remove_dir_all(&shadow_kando);
+        }
+        bail!("Push to remote failed: {reason}\nYour .kando/ directory is unchanged. Fix the remote and try again.");
+    }
+
+    write_kando_toml(cwd, branch)?;
+    // The lock file is in .kando/, and Windows will not remove a folder that
+    // holds an open file.
+    drop(local_lock);
+    std::fs::remove_dir_all(local_kando_dir)?;
+
+    println!("The board '{name}' is now shared on branch '{branch}'.");
+    println!();
+    println!("  .kando/      removed, the board is kept outside the working tree now");
+    println!("  .kando.toml  created, it tells kando where the board is");
+    println!();
+    println!("Commit .kando.toml so others can join the board. If .kando/ was committed");
+    println!("in this repository, commit its removal too.");
+    if last_sync {
+        println!();
+        println!("The board as it was before the move is in {backup_name}/.");
+        println!("Delete that folder once you have seen that nothing is missing.");
+    }
+    Ok(())
+}
+
+/// A folder name for the copy that is not taken yet: the plain name, or the
+/// name with a number when earlier tries left theirs.
+fn free_backup_dir(cwd: &Path) -> PathBuf {
+    let first = cwd.join(BEFORE_MIGRATE_DIR);
+    if !first.exists() {
+        return first;
+    }
+    (2u32..)
+        .map(|n| cwd.join(format!("{BEFORE_MIGRATE_DIR}-{n}")))
+        .find(|dir| !dir.exists())
+        .unwrap_or(first)
+}
+
+/// Whether the board in `kando_dir` names a sync branch other than `branch`.
+fn board_branch_differs(kando_dir: &Path, branch: &str) -> color_eyre::Result<bool> {
+    Ok(load_board(kando_dir)?.sync_branch.as_deref() != Some(branch))
+}
+
 fn cmd_init(cwd: &Path, name: &str, git_branch: Option<String>) -> color_eyre::Result<()> {
     use kando::board::sync;
 
-    // If board already exists (either mode), only allow --git to enable sync
+    // A board is already here. The only thing left to do is share a local one.
     if cwd.join(".kando").exists() || cwd.join(".kando.toml").exists() {
-        if let Some(ref branch) = git_branch {
-            let ctx = resolve_board(cwd)?;
-            let kando_dir = &ctx.kando_dir;
-            let sync_branch = ensure_git_repo(cwd, branch)?;
-            if let Some(branch) = sync_branch {
-                let _lock = lock_board(&ctx)?;
-                let mut board = load_board(kando_dir)?;
-                board.sync_branch = Some(branch.to_string());
-                save_board(kando_dir, &board)?;
-                println!("Git sync enabled on branch: {branch}");
-            }
+        let Some(ref branch) = git_branch else {
+            bail!("Board already exists in this directory. To share it through git, run: kando init --git");
+        };
+        let ctx = resolve_board(cwd)?;
+        if let BoardMode::GitSync { branch: current, .. } = &ctx.mode {
+            println!("This board is already shared on branch '{current}'.");
             return Ok(());
         }
-        bail!("Board already exists in this directory. To enable sync, run: kando init --git");
+        if let Some(old) = load_board(&ctx.kando_dir)?.sync_branch {
+            bail!("{}", old_sync_setup(&old));
+        }
+        if ensure_git_repo(cwd, branch)?.is_none() {
+            return Ok(());
+        }
+        return share_local_board(cwd, &ctx, branch, false);
     }
 
     if let Some(ref branch) = git_branch {
@@ -1404,7 +1561,6 @@ fn cmd_tags(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()> {
 
 fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
     use kando::board::sync;
-    use std::io::{self, Write};
 
     let ctx = resolve_board(cwd)?;
     let kando_dir = &ctx.kando_dir;
@@ -1425,44 +1581,15 @@ fn cmd_sync(cwd: &Path) -> color_eyre::Result<()> {
         return report_sync_push(outcome, &sync_state);
     }
 
-    // Local board: legacy sync path. The question below is asked before the
-    // board is locked, so nobody waits while it sits unanswered.
-    let (branch, _lock) = match load_board(kando_dir)?.sync_branch {
-        Some(b) => (b, lock_board(&ctx)?),
-        None => {
-            print!("No sync branch configured. Enter a branch name to enable sync (or press Enter to cancel): ");
-            io::stdout().flush()?;
-            let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
-            let branch = input.trim().to_string();
-            if branch.is_empty() {
-                println!("Sync cancelled.");
-                return Ok(());
-            }
-            let sync_branch = match ensure_git_repo(cwd, &branch)? {
-                Some(b) => b.to_string(),
-                None => return Ok(()),
-            };
-            let lock = lock_board(&ctx)?;
-            let mut board = load_board(kando_dir)?;
-            board.sync_branch = Some(sync_branch.clone());
-            save_board(kando_dir, &board)?;
-            println!("Git sync enabled on branch: {sync_branch}");
-            (sync_branch, lock)
+    // A board in the working tree is not synced.
+    match load_board(kando_dir)?.sync_branch {
+        Some(old) => {
+            bail!("{}", old_sync_setup(&old));
         }
-    };
-
-    let mut sync_state = sync::init_shadow(kando_dir, &branch)
-        .wrap_err("Failed to initialize sync")?;
-
-    println!("Pulling from remote...");
-    let status = sync::pull(&mut sync_state, kando_dir);
-    tell_about_new_ids(&mut sync_state);
-    report_sync_pull(status, &sync_state)?;
-
-    println!("Pushing to remote...");
-    let outcome = sync::commit_and_push(&mut sync_state, kando_dir, "Manual sync");
-    report_sync_push(outcome, &sync_state)
+        None => {
+            bail!("This board is not synced through git, so there is nothing to sync. To share it through git, run: kando init --git");
+        }
+    }
 }
 
 fn cmd_config_wip(cwd: &Path, column: &str, limit: u32) -> color_eyre::Result<()> {
@@ -1847,18 +1974,19 @@ fn cmd_sync_status(cwd: &Path, json: bool) -> color_eyre::Result<()> {
     let ctx = resolve_board(cwd)?;
     let kando_dir = &ctx.kando_dir;
     let board = load_board(kando_dir)?;
+    let shared_branch = shared_branch_of(&ctx);
 
     if json {
         let mut status = SyncStatusJson {
-            configured: board.sync_branch.is_some(),
-            branch: board.sync_branch.clone(),
+            configured: shared_branch.is_some(),
+            branch: shared_branch.clone(),
             remote: None,
             shadow: None,
             last_sync: None,
             pending_changes: None,
         };
 
-        if let Some(ref branch) = board.sync_branch {
+        if let Some(ref branch) = shared_branch {
             let git_root = sync::find_git_root(cwd);
             if let Some(ref root) = git_root {
                 if let Ok(url) = sync::get_remote_url(root) {
@@ -1898,7 +2026,7 @@ fn cmd_sync_status(cwd: &Path, json: bool) -> color_eyre::Result<()> {
     println!("\nSync Status");
     println!("{}", "─".repeat(40));
 
-    match board.sync_branch.as_deref() {
+    match shared_branch.as_deref() {
         Some(branch) => {
             println!("Branch:   {branch}");
 
@@ -1949,10 +2077,13 @@ fn cmd_sync_status(cwd: &Path, json: bool) -> color_eyre::Result<()> {
                 println!("Git:      not a git repository");
             }
         }
-        None => {
-            println!("Sync not configured.");
-            println!("Run: kando init --git to enable");
-        }
+        None => match board.sync_branch {
+            Some(old) => println!("{}", old_sync_setup(&old)),
+            None => {
+                println!("This board is not synced through git.");
+                println!("To share it through git, run: kando init --git");
+            }
+        },
     }
     println!();
     Ok(())
@@ -1971,8 +2102,9 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
 
     // 1. Board exists. resolve_board finds git-synced boards too, and walks up
     // from subdirectories.
-    let resolved = resolve_board(cwd).map(|ctx| ctx.kando_dir);
-    let kando_dir = match resolved {
+    let resolved = resolve_board(cwd);
+    let shared_branch = resolved.as_ref().ok().and_then(shared_branch_of);
+    let kando_dir = match resolved.map(|ctx| ctx.kando_dir) {
         Ok(dir) if dir.is_dir() => {
             checks.push(DoctorCheck {
                 name: "board_exists".into(),
@@ -2104,7 +2236,18 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
     }
 
     // 5. Git sync checks
-    if let Some(ref branch) = board.sync_branch {
+    if let (None, Some(old)) = (&shared_branch, &board.sync_branch) {
+        let message = format!("Board uses the sync setup from kando 1.x (branch: {old}) and is not synced");
+        let hint = "Run: kando migrate".to_string();
+        if !json {
+            println!("\nGit Sync");
+            println!("  \u{2717} {message}");
+            println!("    \u{2192} {hint}");
+        }
+        checks.push(DoctorCheck { name: "old_sync_setup".into(), passed: false, message, hint: Some(hint) });
+        errors += 1;
+    }
+    if let Some(ref branch) = shared_branch {
         if !json { println!("\nGit Sync (branch: {branch})"); }
 
         // Git repo
@@ -2240,16 +2383,16 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
                 }
             }
         }
-    } else {
+    } else if board.sync_branch.is_none() {
         checks.push(DoctorCheck {
             name: "sync".into(),
             passed: true,
-            message: "Not configured".into(),
-            hint: Some("Run kando init --git to enable".into()),
+            message: "Not synced through git".into(),
+            hint: Some("Run kando init --git to share the board through git".into()),
         });
         if !json {
             println!("\nGit Sync");
-            println!("  \u{2013} Not configured (run kando init --git to enable)");
+            println!("  \u{2013} Not synced through git (run kando init --git to share the board through git)");
         }
     }
 
@@ -3710,85 +3853,27 @@ fn cmd_tui(cwd: &Path, nerd_font_flag: bool) -> color_eyre::Result<()> {
 }
 
 fn cmd_migrate(cwd: &Path) -> color_eyre::Result<()> {
-    use kando::board::sync;
-
-    // Step 1: Ensure there's a local .kando/ board
+    if cwd.join(".kando.toml").exists() {
+        println!("This board already uses the current setup. Nothing to do.");
+        return Ok(());
+    }
     let local_kando_dir = cwd.join(".kando");
     if !local_kando_dir.is_dir() {
-        bail!("No local .kando/ directory found. Nothing to migrate.");
+        bail!("No board found in this directory. Run `kando migrate` where the .kando/ folder is.");
     }
-
-    if cwd.join(".kando.toml").exists() {
-        bail!("Board is already using shadow-primary storage (.kando.toml exists).");
-    }
-
-    // Nothing else may change either copy of the board while it moves.
-    let local_ctx = BoardContext {
+    let ctx = BoardContext {
         kando_dir: local_kando_dir.clone(),
         project_root: cwd.to_path_buf(),
         mode: BoardMode::Local,
     };
-    let local_lock = lock_board(&local_ctx)?;
-
-    // Step 2: Load board and confirm sync_branch is set
-    let board = load_board(&local_kando_dir)?;
-    let branch = match board.sync_branch.as_deref() {
-        Some(b) => b.to_string(),
+    match load_board(&local_kando_dir)?.sync_branch {
+        Some(branch) => share_local_board(cwd, &ctx, &branch, true),
         None => {
-            bail!(
-                "Board has no sync_branch configured. Migration only applies to git-synced boards.\n\
-                 To enable sync first, run: kando init --git"
-            );
+            println!("This is a local board that is not synced through git. Nothing to do.");
+            println!("To share it through git, run: kando init --git");
+            Ok(())
         }
-    };
-
-    // Step 3: Initialize shadow clone
-    let _shadow_lock = lock_board(&BoardContext::for_git_sync(cwd, &branch)?)?;
-    let mut sync_state = sync::init_shadow_for_gitsync(cwd, &branch)
-        .wrap_err("Failed to initialize shadow clone")?;
-
-    // Step 4: Copy .kando/ to shadow
-    let shadow_kando = sync_state.shadow_path.join(".kando");
-    if shadow_kando.exists() {
-        std::fs::remove_dir_all(&shadow_kando)?;
     }
-    sync::copy_dir_contents_pub(&local_kando_dir, &shadow_kando)?;
-
-    // Step 5: Push shadow to remote
-    sync::commit_and_push_shadow(&mut sync_state, &format!("Migrate board '{}'", board.name));
-
-    // Verify push succeeded before proceeding with destructive operations
-    if !sync_state.online {
-        let err_msg = sync_state.last_error.as_deref().unwrap_or("unknown error");
-        bail!(
-            "Push to remote failed: {err_msg}\n\
-             Migration aborted. Your local .kando/ directory is unchanged.\n\
-             Fix the network/remote issue and try again."
-        );
-    }
-
-    // Step 6: Write .kando.toml marker
-    let kando_toml = kando::config::KandoToml { branch: branch.clone() };
-    let toml_str = toml::to_string_pretty(&kando_toml)?;
-    std::fs::write(cwd.join(".kando.toml"), &toml_str)?;
-
-    // Step 7: Remove local .kando/. The lock file is in it, and Windows will
-    // not remove a folder that holds an open file.
-    drop(local_lock);
-    std::fs::remove_dir_all(&local_kando_dir)?;
-
-    println!("Migration complete!");
-    println!();
-    println!("  .kando/      → removed (was local storage)");
-    println!("  .kando.toml  → created (marker for shadow-primary storage)");
-    println!("  Shadow clone → {}", sync_state.shadow_path.display());
-    println!("  Branch       → {branch}");
-    println!();
-    println!("Next steps:");
-    println!("  1. Add .kando.toml to git: git add .kando.toml && git commit -m 'Switch to shadow-primary kando storage'");
-    println!("  2. Verify board works: kando");
-
-    Ok(())
 }
 
 #[cfg(test)]

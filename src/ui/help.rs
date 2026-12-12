@@ -156,7 +156,7 @@ fn build_concepts(lines: &mut Vec<Line<'static>>, key: Style, dim: Style) {
 
     lines.push(Line::from(Span::styled("Git sync", heading)));
     lines.push(Line::from(Span::styled(
-        "Set sync_branch in config.toml to enable automatic syncing.",
+        "Run `kando init --git` to share a board through git.",
         dim,
     )));
     lines.push(Line::from(Span::styled(

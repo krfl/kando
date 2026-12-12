@@ -1199,6 +1199,12 @@ fn background_tick(
 
 const SYNCING_NOTICE: &str = "Syncing with the remote...";
 
+/// Shown when a board that synced the kando 1.x way is opened.
+const OLD_SYNC_NOTICE: &str = "Not synced: this board uses the old sync setup. Run `kando migrate`.";
+
+/// Long enough to notice it and read it.
+const OLD_SYNC_NOTICE_STAYS: Duration = Duration::from_secs(30);
+
 /// Put one line in the middle of the screen. Starting up talks to the remote
 /// before there is a board to draw, and without this the screen stays blank
 /// for as long as that takes.
@@ -1298,34 +1304,11 @@ where
         }
     };
 
-    // For local boards with sync_branch, initialize sync the legacy way
-    if !ctx.is_git_sync() {
-        if let Some(ref branch) = board.sync_branch {
-            show_notice(terminal, SYNCING_NOTICE)?;
-            match sync::init_shadow(kando_dir, branch) {
-                Ok(mut sync_state) => {
-                    sync_state.push_limit = sync::limit_for_saves(sync_state.push_limit);
-                    let init_hint = sync_state.last_error.clone();
-                    let selected_before = state.selected_card_ref(&board).map(|c| c.id.clone());
-                    let status = sync::pull(&mut sync_state, kando_dir);
-                    let conflict = (status == sync::SyncStatus::Conflict).then(|| conflict_message(&sync_state));
-                    state.sync_state = Some(sync_state);
-                    if status == sync::SyncStatus::Updated {
-                        state.notify("Synced from remote");
-                        reload_board(&mut board, &mut state, kando_dir);
-                    }
-                    note_renumbered(&mut state, &board, selected_before.as_deref());
-                    note_sync_error(&mut state, init_hint.as_deref());
-                    if let Some(msg) = conflict {
-                        note_sync_error(&mut state, Some(&msg));
-                    }
-                    note_current_sync_error(&mut state);
-                }
-                Err(e) => {
-                    state.notify_error(format!("Sync init failed: {e}"));
-                }
-            }
-        }
+    // A board in the working tree that still names a sync branch synced the
+    // kando 1.x way. It opens, but nothing is synced until it is moved.
+    if !ctx.is_git_sync() && board.sync_branch.is_some() {
+        state.notify_error(OLD_SYNC_NOTICE);
+        state.notification_expires = Some(Instant::now() + OLD_SYNC_NOTICE_STAYS);
     }
 
     // Run auto-close on startup. It saves the whole board, so first pick up

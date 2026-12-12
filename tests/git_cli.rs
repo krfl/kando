@@ -445,7 +445,7 @@ fn commands_on_a_synced_board_wait_for_it_reads_included() {
         mode: kando::BoardMode::GitSync { shadow_root, branch: "kando".into() },
     };
     let held = ctx.lock(std::time::Duration::ZERO).unwrap();
-    let mut waiting: Vec<Waiting> = [vec!["add", "patient"], vec!["list"], vec!["sync"], vec!["init", "--git"]]
+    let mut waiting: Vec<Waiting> = [vec!["add", "patient"], vec!["list"], vec!["sync"]]
         .iter()
         .map(|args| Waiting::start(&sb, &work, args))
         .collect();
@@ -460,34 +460,43 @@ fn commands_on_a_synced_board_wait_for_it_reads_included() {
     assert_eq!(cards_on_remote(&sb, &remote), [".kando/columns/backlog/1.md"]);
 }
 
-/// A local board that syncs to a branch. Turning sync on, a sync and the move
-/// to a shadow clone all change the board, so all three wait for it.
-#[test]
-fn sync_and_migrate_wait_for_a_local_board() {
-    let sb = Sandbox::new();
-    let (_remote, work) = sb.remote_and_work();
-    assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
-    assert_ok(&sb.kando(&work, &["init", "--git"]), "enable sync");
-    assert_ok(&sb.kando(&work, &["add", "one"]), "add");
-    let ctx = kando::BoardContext {
-        kando_dir: work.join(".kando"),
-        project_root: work.clone(),
-        mode: kando::BoardMode::Local,
-    };
+/// Make the local board in `work` look like one from kando 1.x that syncs
+/// to the branch `kando`.
+fn use_the_old_sync_setup(work: &Path) {
+    let config = work.join(".kando/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("[board]\n"), "{text}");
+    std::fs::write(&config, text.replacen("[board]\n", "[board]\nsync_branch = \"kando\"\n", 1)).unwrap();
+}
 
-    for args in [vec!["init", "--git"], vec!["sync"], vec!["migrate"]] {
+/// Sharing a local board and moving an old one both change the board, so
+/// both wait for it.
+#[test]
+fn sharing_and_migrating_wait_for_a_local_board() {
+    for (old_setup, args) in [(false, vec!["init", "--git"]), (true, vec!["migrate"])] {
+        let sb = Sandbox::new();
+        let (_remote, work) = sb.remote_and_work();
+        assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
+        assert_ok(&sb.kando(&work, &["add", "one"]), "add");
+        if old_setup {
+            use_the_old_sync_setup(&work);
+        }
+        let ctx = kando::BoardContext {
+            kando_dir: work.join(".kando"),
+            project_root: work.clone(),
+            mode: kando::BoardMode::Local,
+        };
+
         let held = ctx.lock(std::time::Duration::ZERO).unwrap();
         let mut command = Waiting::start(&sb, &work, &args);
         command.until_it_says_so();
         drop(held);
         assert_ok(&command.finish(), &args.join(" "));
+        assert!(work.join(".kando.toml").exists(), "the board was not moved by {args:?}");
+        assert!(!work.join(".kando").exists(), "{args:?} left the local board behind");
     }
-    assert!(work.join(".kando.toml").exists(), "the board was not migrated");
 }
 
-/// A command whose output nobody reads fills the pipe and stops there. It must
-/// have let go of the board by then, or `kando log | less` would keep everyone
-/// else out for as long as the pager is open.
 #[test]
 fn a_reader_stuck_on_its_output_does_not_keep_a_synced_board_locked() {
     let sb = Sandbox::new();
@@ -593,30 +602,397 @@ fn following_the_log_does_not_keep_a_synced_board_locked() {
     assert!(started.elapsed() < std::time::Duration::from_secs(30), "add waited for the follower");
 }
 
+// ── Sharing a local board, and moving one from kando 1.x ──
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn stdout_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 #[test]
-fn migrate_does_not_take_the_lock_file_along() {
+fn init_git_shares_a_local_board_with_its_cards() {
     let sb = Sandbox::new();
     let (remote, work) = sb.remote_and_work();
-
-    // A local board that syncs to a branch, the older way of sharing one.
-    assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
-    assert_ok(&sb.kando(&work, &["init", "--git"]), "enable sync");
+    assert_ok(&sb.kando(&work, &["init", "--name", "Mine"]), "init");
     assert_ok(&sb.kando(&work, &["add", "one"]), "add");
-    assert_ok(&sb.kando(&work, &["sync"]), "sync");
     assert!(work.join(".kando/.lock").exists());
 
-    assert_ok(&sb.kando(&work, &["migrate"]), "migrate");
+    let out = sb.kando(&work, &["init", "--git"]);
+    assert_ok(&out, "init --git");
+    assert!(stdout_of(&out).contains("is now shared on branch 'kando'"), "{}", stdout_of(&out));
     assert!(!work.join(".kando").exists(), "the local board should be gone");
     assert!(work.join(".kando.toml").exists());
+    assert!(!work.join(".kando-before-migrate").exists(), "nothing was at risk, so no copy");
 
     let on_remote = sb.git(&remote, &["ls-tree", "-r", "--name-only", "kando"]);
     assert!(on_remote.contains(".kando/columns/backlog/1.md"), "{on_remote}");
     assert!(!on_remote.contains(".lock"), "{on_remote}");
     assert!(!sb.shadow().join(".kando/.lock").exists());
 
-    // The migrated board still takes changes.
-    assert_ok(&sb.kando(&work, &["add", "two"]), "add after migrate");
+    // The shared board takes changes, and they reach the remote by themselves.
+    assert_ok(&sb.kando(&work, &["add", "two"]), "add after sharing");
     assert_eq!(cards_on_remote(&sb, &remote).len(), 2);
+}
+
+#[test]
+fn init_git_does_not_replace_a_board_that_is_already_on_the_branch() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+
+    // A teammate shares a board on the branch first.
+    let other = sb.root().join("other");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "other"]);
+    // They are on a machine of their own, so their clone is kept elsewhere.
+    let their_cache = sb.root().join("their-cache").to_string_lossy().into_owned();
+    assert_ok(&sb.kando_with_cache_dir(&other, &their_cache, &["init", "--git", "--name", "Theirs"]), "their init");
+    assert_ok(&sb.kando_with_cache_dir(&other, &their_cache, &["add", "their card"]), "their add");
+    let before = sb.git(&remote, &["rev-parse", "kando"]);
+
+    assert_ok(&sb.kando(&work, &["init", "--name", "Mine"]), "init");
+    assert_ok(&sb.kando(&work, &["add", "my card"]), "add");
+    let out = sb.kando(&work, &["init", "--git"]);
+    assert!(!out.status.success(), "sharing over another board should fail");
+    assert!(stderr_of(&out).contains("already holds a board"), "{}", stderr_of(&out));
+
+    assert_eq!(sb.git(&remote, &["rev-parse", "kando"]), before, "the remote board changed");
+    assert!(work.join(".kando/columns/backlog/1.md").exists(), "the local board was touched");
+    assert!(!work.join(".kando.toml").exists());
+
+    // Another branch is free, as the message says.
+    assert_ok(&sb.kando(&work, &["init", "--git", "mine"]), "init --git mine");
+    let mine = sb.git(&remote, &["show", "mine:.kando/columns/backlog/1.md"]);
+    assert!(mine.contains("my card"), "{mine}");
+    let theirs = sb.git(&remote, &["show", "kando:.kando/columns/backlog/1.md"]);
+    assert!(theirs.contains("their card"), "their board was changed:\n{theirs}");
+    assert_eq!(sb.git(&remote, &["rev-parse", "kando"]), before);
+}
+
+/// One machine keeps one clone for each remote. When that clone already holds
+/// a board on another branch, a second board must not be committed into it.
+#[test]
+fn a_second_board_is_not_put_on_the_branch_of_the_first() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    let other = sb.root().join("other");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "other"]);
+    assert_ok(&sb.kando(&other, &["init", "--git", "--name", "First"]), "first init");
+    assert_ok(&sb.kando(&other, &["add", "first card"]), "first add");
+    let shadow_before = sb.git(&sb.shadow(), &["rev-parse", "HEAD"]);
+    let remote_before = sb.git(&remote, &["rev-parse", "kando"]);
+
+    assert_ok(&sb.kando(&work, &["init", "--name", "Second"]), "init");
+    assert_ok(&sb.kando(&work, &["add", "second card"]), "add");
+    let out = sb.kando(&work, &["init", "--git", "second"]);
+    assert!(!out.status.success(), "sharing into the clone of another board should fail");
+    assert!(stderr_of(&out).contains("is on branch 'kando'"), "{}", stderr_of(&out));
+
+    assert_eq!(sb.git(&sb.shadow(), &["rev-parse", "HEAD"]), shadow_before, "the clone got a commit");
+    assert_eq!(sb.git(&sb.shadow(), &["status", "--porcelain"]), "", "the clone was changed");
+    assert_eq!(sb.git(&remote, &["rev-parse", "kando"]), remote_before);
+    assert!(work.join(".kando/columns/backlog/1.md").exists());
+    assert!(stdout_of(&sb.kando(&other, &["list"])).contains("first card"));
+}
+
+/// Make the remote turn every push away, or take them again.
+#[cfg(unix)]
+fn remote_refuses_pushes(remote: &Path, refuse: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = remote.join("hooks/pre-receive");
+    if refuse {
+        std::fs::create_dir_all(remote.join("hooks")).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\necho 'not today' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    } else {
+        std::fs::remove_file(&hook).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_share_whose_push_failed_leaves_nothing_behind_and_can_be_tried_again() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--name", "Mine"]), "init");
+    assert_ok(&sb.kando(&work, &["add", "my card"]), "add");
+
+    remote_refuses_pushes(&remote, true);
+    let out = sb.kando(&work, &["init", "--git"]);
+    assert!(!out.status.success(), "the push was refused, so this should fail");
+    assert!(stderr_of(&out).contains("Push to remote failed"), "{}", stderr_of(&out));
+    assert!(work.join(".kando/columns/backlog/1.md").exists(), "the local board was touched");
+    assert!(!work.join(".kando.toml").exists());
+    // Nothing waits in the clone to go out with a later push.
+    let shadow = sb.shadow();
+    assert!(!shadow.join(".kando/config.toml").exists(), "the board was left in the clone");
+    assert_eq!(sb.git(&shadow, &["status", "--porcelain"]), "");
+    assert_eq!(sb.git(&shadow, &["log", "--oneline", "origin/main..HEAD"]), "", "a commit was left in the clone");
+
+    // Meanwhile a teammate, on a machine of their own, starts a board there.
+    remote_refuses_pushes(&remote, false);
+    let other = sb.root().join("other");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "other"]);
+    let their_cache = sb.root().join("their-cache").to_string_lossy().into_owned();
+    assert_ok(&sb.kando_with_cache_dir(&other, &their_cache, &["init", "--git", "--name", "Theirs"]), "their init");
+    assert_ok(&sb.kando_with_cache_dir(&other, &their_cache, &["add", "their card"]), "their add");
+
+    // The second try is refused, and joining their board afterwards works.
+    let out = sb.kando(&work, &["init", "--git"]);
+    assert!(stderr_of(&out).contains("already holds a board"), "{}", stderr_of(&out));
+    std::fs::remove_dir_all(work.join(".kando")).unwrap();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "join");
+    let list = stdout_of(&sb.kando(&work, &["list"]));
+    assert!(list.contains("their card") && !list.contains("my card"), "{list}");
+    assert_ok(&sb.kando(&work, &["sync"]), "sync after joining");
+    let theirs = sb.git(&remote, &["show", "kando:.kando/columns/backlog/1.md"]);
+    assert!(theirs.contains("their card"), "their card was replaced:\n{theirs}");
+}
+
+#[cfg(unix)]
+#[test]
+fn each_try_of_migrate_keeps_its_own_copy() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+
+    // The team's board is on the branch, and this machine never synced.
+    let other = sb.root().join("other");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "other"]);
+    let their_cache = sb.root().join("their-cache").to_string_lossy().into_owned();
+    assert_ok(&sb.kando_with_cache_dir(&other, &their_cache, &["init", "--git", "--name", "Team"]), "their init");
+
+    assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
+    use_the_old_sync_setup(&work);
+    assert_ok(&sb.kando(&work, &["add", "first"]), "add");
+
+    // The first try cannot reach the remote.
+    let url = sb.git(&work, &["remote", "get-url", "origin"]);
+    sb.git(&work, &["remote", "set-url", "origin", &format!("{url}-gone")]);
+    assert!(!sb.kando(&work, &["migrate"]).status.success(), "migrate without a remote should fail");
+    sb.git(&work, &["remote", "set-url", "origin", &url]);
+
+    // Work goes on, then the second try gets through.
+    assert_ok(&sb.kando(&work, &["add", "made between the tries"]), "add");
+    assert_ok(&sb.kando(&work, &["migrate"]), "second migrate");
+
+    let copies: Vec<String> = std::fs::read_dir(&work)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".kando-before-migrate"))
+        .collect();
+    let kept = copies.iter().any(|dir| {
+        std::fs::read_to_string(work.join(dir).join("columns/backlog/2.md"))
+            .is_ok_and(|card| card.contains("made between the tries"))
+    });
+    assert!(kept, "the card made between the tries is in no copy: {copies:?}");
+}
+
+#[test]
+fn init_git_on_a_shared_board_changes_nothing() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+    let before = sb.git(&remote, &["rev-parse", "kando"]);
+
+    let out = sb.kando(&work, &["init", "--git", "elsewhere"]);
+    assert_ok(&out, "second init --git");
+    assert!(stdout_of(&out).contains("already shared on branch 'kando'"), "{}", stdout_of(&out));
+    assert_eq!(sb.git(&remote, &["rev-parse", "kando"]), before);
+    assert!(std::fs::read_to_string(work.join(".kando.toml")).unwrap().contains("\"kando\""));
+}
+
+#[test]
+fn a_local_board_has_nothing_to_sync() {
+    let sb = Sandbox::new();
+    let (_remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init"]), "init");
+
+    let out = sb.kando(&work, &["sync"]);
+    assert!(!out.status.success());
+    assert!(stderr_of(&out).contains("kando init --git"), "{}", stderr_of(&out));
+
+    let out = sb.kando(&work, &["migrate"]);
+    assert_ok(&out, "migrate on a plain local board");
+    assert!(stdout_of(&out).contains("Nothing to do"), "{}", stdout_of(&out));
+    assert!(work.join(".kando").exists());
+}
+
+#[test]
+fn a_board_with_the_old_sync_setup_points_at_migrate_and_is_left_alone() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init"]), "init");
+    use_the_old_sync_setup(&work);
+
+    // It still works as a board on this machine.
+    assert_ok(&sb.kando(&work, &["add", "one"]), "add");
+    assert!(stdout_of(&sb.kando(&work, &["list"])).contains("one"));
+
+    for args in [vec!["sync"], vec!["init", "--git"]] {
+        let out = sb.kando(&work, &args);
+        assert!(!out.status.success(), "{args:?} should fail");
+        assert!(stderr_of(&out).contains("kando migrate"), "{args:?}: {}", stderr_of(&out));
+    }
+    let out = sb.kando(&work, &["doctor"]);
+    assert!(!out.status.success(), "doctor should report the old setup");
+    assert!(stdout_of(&out).contains("kando migrate"), "{}", stdout_of(&out));
+    assert!(stdout_of(&sb.kando(&work, &["sync-status"])).contains("kando migrate"));
+
+    assert!(work.join(".kando/columns/backlog/1.md").exists());
+    assert!(!work.join(".kando.toml").exists());
+    assert!(sb.git(&remote, &["branch", "--list", "kando"]).is_empty(), "something was pushed");
+}
+
+/// Put the board in `work` on the remote branch `kando` and make the shadow
+/// clone look like one this board has been syncing with, the way a board
+/// from kando 1.x would have left things.
+fn pretend_the_old_board_has_synced(sb: &Sandbox, remote: &Path, work: &Path) {
+    let seed = sb.root().join("old-sync");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "old-sync"]);
+    sb.git(&seed, &["checkout", "--orphan", "kando"]);
+    sb.git(&seed, &["rm", "-rf", "--quiet", "."]);
+    copy_board(&work.join(".kando"), &seed.join(".kando"));
+    sb.git(&seed, &["add", "-A"]);
+    sb.git(&seed, &["commit", "-m", "board"]);
+    sb.git(&seed, &["push", "origin", "kando"]);
+
+    // The shadow is found by a name made from the remote's address. A shadow
+    // without a list of synced folders is one from before there was a list,
+    // and its board counts as synced.
+    let url = sb.git(work, &["remote", "get-url", "origin"]);
+    let shadow = sb.cache().join(kando::board::sync::shadow_dir_for(&url).file_name().unwrap());
+    std::fs::create_dir_all(sb.cache()).unwrap();
+    sb.git(sb.root(), &["clone", "--branch", "kando", &url, &shadow.to_string_lossy()]);
+    let _ = std::fs::remove_file(shadow.join(".git/kando-synced"));
+}
+
+/// Copy the card and config files of a board, leaving the lock file and the
+/// settings that are only for one machine.
+fn copy_board(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == ".lock" || name == "local.toml" {
+            continue;
+        }
+        if entry.path().is_dir() {
+            copy_board(&entry.path(), &to.join(&name));
+        } else {
+            std::fs::copy(entry.path(), to.join(&name)).unwrap();
+        }
+    }
+}
+
+/// A teammate, working in a clone of their own, puts a card file with this
+/// id on the branch.
+fn teammate_pushes_a_card(sb: &Sandbox, remote: &Path, id: &str, title: &str) {
+    let dir = sb.root().join(format!("teammate-{id}"));
+    sb.git(sb.root(), &["clone", "--branch", "kando", &remote.to_string_lossy(), &dir.to_string_lossy()]);
+    let first = std::fs::read_to_string(dir.join(".kando/columns/backlog/1.md")).unwrap();
+    let card = first.replace("id = \"1\"", &format!("id = \"{id}\"")).replace("one", title);
+    std::fs::write(dir.join(format!(".kando/columns/backlog/{id}.md")), card).unwrap();
+    sb.git(&dir, &["add", "-A"]);
+    sb.git(&dir, &["commit", "-m", "their card"]);
+    sb.git(&dir, &["push", "origin", "kando"]);
+}
+
+#[test]
+fn migrate_syncs_one_last_time_and_keeps_the_cards_of_both_sides() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
+    use_the_old_sync_setup(&work);
+    assert_ok(&sb.kando(&work, &["add", "one"]), "add");
+    pretend_the_old_board_has_synced(&sb, &remote, &work);
+
+    // Since the last sync both sides added a card.
+    teammate_pushes_a_card(&sb, &remote, "7", "theirs");
+    assert_ok(&sb.kando(&work, &["add", "mine"]), "add mine");
+
+    let out = sb.kando(&work, &["migrate"]);
+    assert_ok(&out, "migrate");
+    assert!(!work.join(".kando").exists(), "the local board should be gone");
+    assert!(work.join(".kando.toml").exists());
+    assert!(work.join(".kando-before-migrate/columns/backlog/2.md").exists(), "no copy was kept");
+    assert!(stdout_of(&out).contains(".kando-before-migrate"), "{}", stdout_of(&out));
+
+    let on_remote = cards_on_remote(&sb, &remote);
+    for id in ["1", "2", "7"] {
+        assert!(on_remote.contains(&format!(".kando/columns/backlog/{id}.md")), "{on_remote:?}");
+    }
+    assert!(!sb.git(&remote, &["ls-tree", "-r", "--name-only", "kando"]).contains(".lock"));
+
+    let list = stdout_of(&sb.kando(&work, &["list"]));
+    for title in ["one", "mine", "theirs"] {
+        assert!(list.contains(title), "{title} is missing:\n{list}");
+    }
+    // The folder with the copy is not taken for a board.
+    assert_ok(&sb.kando(&work, &["add", "after"]), "add after migrate");
+    assert_eq!(cards_on_remote(&sb, &remote).len(), 4);
+}
+
+#[test]
+fn migrate_stops_on_a_conflict_and_leaves_the_board_where_it_is() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
+    use_the_old_sync_setup(&work);
+    assert_ok(&sb.kando(&work, &["add", "one"]), "add");
+    pretend_the_old_board_has_synced(&sb, &remote, &work);
+
+    // Both sides give card 1 another title.
+    let dir = sb.root().join("teammate");
+    sb.git(sb.root(), &["clone", "--branch", "kando", &remote.to_string_lossy(), "teammate"]);
+    let path = dir.join(".kando/columns/backlog/1.md");
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("one", "theirs")).unwrap();
+    sb.git(&dir, &["commit", "-am", "retitle"]);
+    sb.git(&dir, &["push", "origin", "kando"]);
+    assert_ok(&sb.kando(&work, &["edit", "1", "--title", "mine"]), "edit");
+    let before = sb.git(&remote, &["rev-parse", "kando"]);
+
+    let out = sb.kando(&work, &["migrate"]);
+    assert!(!out.status.success(), "migrate should stop on a conflict");
+    assert!(stderr_of(&out).contains("The board was not moved"), "{}", stderr_of(&out));
+    assert!(std::fs::read_to_string(work.join(".kando/columns/backlog/1.md")).unwrap().contains("mine"));
+    assert!(!work.join(".kando.toml").exists());
+    assert_eq!(sb.git(&remote, &["rev-parse", "kando"]), before);
+}
+
+/// On a machine whose board never synced, the last sync takes the board from
+/// the remote, as a first sync always did. What was here is kept in a copy.
+#[test]
+fn migrate_on_a_machine_that_never_synced_keeps_a_copy_of_what_was_there() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+
+    let other = sb.root().join("other");
+    sb.git(sb.root(), &["clone", &remote.to_string_lossy(), "other"]);
+    assert_ok(&sb.kando(&other, &["init", "--git", "--name", "Team"]), "their init");
+    assert_ok(&sb.kando(&other, &["add", "from the team"]), "their add");
+
+    assert_ok(&sb.kando(&work, &["init", "--name", "Old"]), "init");
+    use_the_old_sync_setup(&work);
+    assert_ok(&sb.kando(&work, &["add", "only here"]), "add");
+
+    assert_ok(&sb.kando(&work, &["migrate"]), "migrate");
+    let list = stdout_of(&sb.kando(&work, &["list"]));
+    assert!(list.contains("from the team"), "{list}");
+    let kept = std::fs::read_to_string(work.join(".kando-before-migrate/columns/backlog/1.md")).unwrap();
+    assert!(kept.contains("only here"), "{kept}");
+}
+
+#[test]
+fn migrate_on_a_board_that_already_moved_changes_nothing() {
+    let sb = Sandbox::new();
+    let (remote, work) = sb.remote_and_work();
+    assert_ok(&sb.kando(&work, &["init", "--git"]), "init --git");
+    let before = sb.git(&remote, &["rev-parse", "kando"]);
+    let out = sb.kando(&work, &["migrate"]);
+    assert_ok(&out, "migrate");
+    assert!(stdout_of(&out).contains("Nothing to do"), "{}", stdout_of(&out));
+    assert_eq!(sb.git(&remote, &["rev-parse", "kando"]), before);
 }
 
 // ── A remote that does not answer ──
