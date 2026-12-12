@@ -44,7 +44,9 @@ pub struct Board {
 /// Board-level policies for hygiene automation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policies {
-    /// Cards untouched for this many days get auto-closed. 0 = disabled.
+    /// Cards untouched for this many days get auto-closed. 0 = disabled,
+    /// which is what a new board starts with: a card stays where it was put
+    /// until the board is told otherwise.
     #[serde(default = "default_auto_close_days")]
     pub auto_close_days: u32,
     /// Which column auto-closed cards move to.
@@ -62,7 +64,7 @@ pub struct Policies {
 }
 
 fn default_auto_close_days() -> u32 {
-    30
+    0
 }
 fn default_auto_close_target() -> String {
     "archive".to_string()
