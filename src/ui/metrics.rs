@@ -136,19 +136,15 @@ pub fn render_metrics(f: &mut Frame, area: Rect, board: &Board, scroll: &mut u16
     lines.push(Line::from(""));
 
     // ── Throughput ──
-    if !metrics.throughput_per_week.is_empty() {
+    let weeks = kando::board::metrics::weekly_rows(&metrics);
+    if !weeks.is_empty() {
         lines.push(Line::from(Span::styled("Throughput (cards/week)", heading)));
         lines.push(Line::from(""));
 
-        let max_tp = metrics
-            .throughput_per_week
-            .iter()
-            .map(|(_, c)| *c)
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let max_tp = weeks.iter().map(|row| row.completed).max().unwrap_or(1).max(1);
         let tp_bar_max = (inner.width as usize).saturating_sub(30).min(40);
-        for (i, (week_label, count)) in metrics.throughput_per_week.iter().enumerate() {
+        for row in &weeks {
+            let (week_label, count, arrival) = (&row.week, &row.completed, row.arrived);
             let bar_len = if *count > 0 {
                 (*count as usize * tp_bar_max) / max_tp as usize
             } else {
@@ -162,7 +158,6 @@ pub fn render_metrics(f: &mut Frame, area: Rect, board: &Board, scroll: &mut u16
             } else {
                 Style::default().fg(Theme::WIP_OK)
             };
-            let arrival = metrics.arrival_per_week.get(i).map_or(0, |(_, c)| *c);
             lines.push(Line::from(vec![
                 Span::styled(format!("  {:<10} ", week_label), label),
                 Span::styled(bar_pad, style),
