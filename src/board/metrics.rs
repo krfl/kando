@@ -630,6 +630,56 @@ fn monday_of_week(week: IsoWeek) -> NaiveDate {
         .expect("valid ISO week")
 }
 
+/// One week of the board: how many cards were finished and how many came in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeekRow {
+    /// The week as `2026-W49`.
+    pub week: String,
+    pub completed: u32,
+    pub arrived: u32,
+}
+
+/// The weeks to show, each with its finished cards and its new cards.
+///
+/// `throughput_per_week` and `arrival_per_week` each start at their own
+/// first week, so they cannot be read side by side by position. This lines
+/// them up by week and covers every week from the first to the last in
+/// either list.
+///
+/// Empty until a card is finished. The rows are shown as the throughput of
+/// the board and there is none before that.
+pub fn weekly_rows(metrics: &BoardMetrics) -> Vec<WeekRow> {
+    if metrics.throughput_per_week.is_empty() {
+        return Vec::new();
+    }
+    let monday = |label: &str| NaiveDate::parse_from_str(&format!("{label}-1"), "%G-W%V-%u").ok();
+    let count_in = |list: &[(String, u32)], label: &str| {
+        list.iter().find(|(week, _)| week == label).map_or(0, |(_, count)| *count)
+    };
+    let mondays: Vec<NaiveDate> = metrics
+        .throughput_per_week
+        .iter()
+        .chain(&metrics.arrival_per_week)
+        .filter_map(|(label, _)| monday(label))
+        .collect();
+    let (Some(first), Some(last)) = (mondays.iter().min(), mondays.iter().max()) else {
+        return Vec::new();
+    };
+
+    let mut rows = Vec::new();
+    let mut current = *first;
+    while current <= *last {
+        let week = format_week(current.iso_week());
+        rows.push(WeekRow {
+            completed: count_in(&metrics.throughput_per_week, &week),
+            arrived: count_in(&metrics.arrival_per_week, &week),
+            week,
+        });
+        current += chrono::TimeDelta::weeks(1);
+    }
+    rows
+}
+
 // ── Text/CSV formatting ──
 
 /// Human-readable multi-line text output for the CLI.
@@ -705,19 +755,19 @@ pub fn format_text(metrics: &BoardMetrics) -> String {
     out.push('\n');
 
     // Throughput
-    if !metrics.throughput_per_week.is_empty() {
+    let weeks = weekly_rows(metrics);
+    if !weeks.is_empty() {
         out.push_str("Throughput (cards/week)\n");
-        let max_count = metrics.throughput_per_week.iter().map(|(_, c)| *c).max().unwrap_or(1);
+        let max_count = weeks.iter().map(|row| row.completed).max().unwrap_or(1);
         let bar_max = 30;
-        for (i, (label, count)) in metrics.throughput_per_week.iter().enumerate() {
+        for row in &weeks {
             let bar_len = if max_count > 0 {
-                (*count as usize * bar_max) / max_count as usize
+                (row.completed as usize * bar_max) / max_count as usize
             } else {
                 0
             };
             let bar: String = "\u{2588}".repeat(bar_len);
-            let arrival = metrics.arrival_per_week.get(i).map_or(0, |(_, c)| *c);
-            out.push_str(&format!("  {:<10} {bar} {count}  (arrived: {arrival})\n", label));
+            out.push_str(&format!("  {:<10} {bar} {}  (arrived: {})\n", row.week, row.completed, row.arrived));
         }
         if let Some(stddev) = metrics.throughput_stddev {
             out.push_str(&format!("  Variability: stddev {:.1} cards/week\n", stddev));
@@ -757,9 +807,8 @@ pub fn format_csv(metrics: &BoardMetrics) -> String {
 
     // Throughput + arrival section
     out.push_str("week,completed,arrived\n");
-    for (i, (label, count)) in metrics.throughput_per_week.iter().enumerate() {
-        let arrival = metrics.arrival_per_week.get(i).map_or(0, |(_, c)| *c);
-        out.push_str(&format!("{label},{count},{arrival}\n"));
+    for row in weekly_rows(metrics) {
+        out.push_str(&format!("{},{},{}\n", row.week, row.completed, row.arrived));
     }
     out.push('\n');
 
@@ -880,6 +929,113 @@ mod tests {
         assert_eq!(further_east.throughput_per_week, vec![("2026-W50".to_string(), 1)]);
         // Made on Saturday 23:30 in UTC, which is still Sunday further east.
         assert_eq!(further_east.arrival_per_week, vec![("2026-W49".to_string(), 1)]);
+    }
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    fn row(week: &str, completed: u32, arrived: u32) -> WeekRow {
+        WeekRow { week: week.into(), completed, arrived }
+    }
+
+    /// Three cards made in week 47, of which one was finished in week 49
+    /// and one in week 50. The third is still open.
+    fn made_early_finished_late() -> BoardMetrics {
+        let made = at("2026-11-17T10:00:00Z");
+        let mut open = Card::new("3".into(), "Card 3".into());
+        open.created = made;
+        let board = make_board(vec![
+            make_column("backlog", "Backlog", vec![open]),
+            make_column("done", "Done", vec![
+                card_completed_at("1", made, at("2026-12-02T10:00:00Z")),
+                card_completed_at("2", made, at("2026-12-09T10:00:00Z")),
+            ]),
+        ]);
+        compute_metrics(&board, Some(at("2026-11-01T00:00:00Z")), None)
+    }
+
+    #[test]
+    fn weekly_rows_put_arrivals_on_the_week_the_cards_were_made() {
+        let metrics = made_early_finished_late();
+        // Each list starts at its own first week.
+        assert_eq!(metrics.arrival_per_week[0], ("2026-W47".to_string(), 3));
+        assert_eq!(metrics.throughput_per_week[0], ("2026-W49".to_string(), 1));
+
+        assert_eq!(weekly_rows(&metrics), vec![
+            row("2026-W47", 0, 3),
+            row("2026-W48", 0, 0),
+            row("2026-W49", 1, 0),
+            row("2026-W50", 1, 0),
+        ]);
+    }
+
+    #[test]
+    fn the_text_and_csv_show_arrivals_on_the_week_the_cards_were_made() {
+        let metrics = made_early_finished_late();
+
+        let csv = format_csv(&metrics);
+        assert!(csv.starts_with("week,completed,arrived\n2026-W47,0,3\n2026-W48,0,0\n2026-W49,1,0\n2026-W50,1,0\n\n"), "{csv}");
+
+        let text = format_text(&metrics);
+        let line_for = |week: &str| text.lines().find(|line| line.contains(week)).unwrap_or_else(|| panic!("no {week} in:\n{text}"));
+        assert!(line_for("2026-W47").ends_with("0  (arrived: 3)"), "{text}");
+        assert!(line_for("2026-W49").ends_with("1  (arrived: 0)"), "{text}");
+    }
+
+    #[test]
+    fn weekly_rows_put_arrivals_right_when_the_finished_cards_come_first() {
+        // The finished card was made before the window, so it is no arrival.
+        // The first arrival is a week after the first finished card.
+        let mut open = Card::new("2".into(), "Card 2".into());
+        open.created = at("2026-12-09T10:00:00Z");
+        let board = make_board(vec![
+            make_column("backlog", "Backlog", vec![open]),
+            make_column("done", "Done", vec![
+                card_completed_at("1", at("2026-10-01T10:00:00Z"), at("2026-12-02T10:00:00Z")),
+            ]),
+        ]);
+        let metrics = compute_metrics(&board, Some(at("2026-11-01T00:00:00Z")), None);
+
+        assert_eq!(weekly_rows(&metrics), vec![row("2026-W49", 1, 0), row("2026-W50", 0, 1)]);
+        assert!(format_csv(&metrics).contains("2026-W49,1,0\n2026-W50,0,1\n"));
+    }
+
+    #[test]
+    fn weekly_rows_wait_for_the_first_finished_card() {
+        let mut open = Card::new("1".into(), "Card 1".into());
+        open.created = at("2026-11-17T10:00:00Z");
+        let board = make_board(vec![make_column("backlog", "Backlog", vec![open])]);
+        let metrics = compute_metrics(&board, Some(at("2026-11-01T00:00:00Z")), None);
+
+        // The new card is counted but there is no throughput to show yet.
+        assert_eq!(metrics.arrival_per_week, vec![("2026-W47".to_string(), 1)]);
+        assert!(weekly_rows(&metrics).is_empty());
+        assert!(!format_text(&metrics).contains("Throughput"));
+        assert!(format_csv(&metrics).starts_with("week,completed,arrived\n\n"));
+    }
+
+    #[test]
+    fn weekly_rows_run_over_the_turn_of_a_year_with_53_weeks() {
+        // 2026 has 53 weeks. Week 53 ends on 3 January 2027.
+        let made = at("2026-12-29T10:00:00Z");
+        let board = make_board(vec![make_column("done", "Done", vec![
+            card_completed_at("1", made, at("2027-01-12T10:00:00Z")),
+        ])]);
+        let metrics = compute_metrics(&board, Some(at("2026-12-01T00:00:00Z")), None);
+
+        assert_eq!(weekly_rows(&metrics), vec![
+            row("2026-W53", 0, 1),
+            row("2027-W01", 0, 0),
+            row("2027-W02", 1, 0),
+        ]);
+    }
+
+    #[test]
+    fn weekly_rows_are_empty_for_an_empty_board() {
+        let metrics = compute_metrics(&make_board(vec![]), None, None);
+        assert!(weekly_rows(&metrics).is_empty());
+        assert!(!format_text(&metrics).contains("Throughput"));
     }
 
     fn card_started_completed(id: &str, created: DateTime<Utc>, started: DateTime<Utc>, completed: DateTime<Utc>) -> Card {
