@@ -138,11 +138,7 @@ enum Command {
         column: String,
     },
     /// List all tags with card counts
-    Tags {
-        /// Output in CSV format for piping to other tools
-        #[arg(long, conflicts_with = "json")]
-        csv: bool,
-    },
+    Tags,
     /// Manually sync with remote (pull + push)
     Sync,
     /// Configure board settings
@@ -167,9 +163,6 @@ enum Command {
     Trash {
         #[command(subcommand)]
         action: Option<TrashAction>,
-        /// Output in CSV format for piping to other tools (applies to list only)
-        #[arg(long, conflicts_with = "json")]
-        csv: bool,
     },
     /// Print the raw card file (frontmatter + body) to stdout
     Show {
@@ -216,18 +209,11 @@ enum Command {
 #[derive(Subcommand)]
 enum ArchiveAction {
     /// List all archived cards
-    List {
-        /// Output in CSV format for piping to other tools
-        #[arg(long, conflicts_with = "json")]
-        csv: bool,
-    },
+    List,
     /// Full-text search archived cards (title + body, case-insensitive)
     Search {
         /// Search query (omit to list all archived cards)
         query: Option<String>,
-        /// Output in CSV format for piping to other tools
-        #[arg(long, conflicts_with = "json")]
-        csv: bool,
     },
     /// Move a card from archive back to a column
     Restore {
@@ -253,11 +239,7 @@ enum TrashAction {
 #[derive(Subcommand)]
 enum ColAction {
     /// List all columns with their position, slug, card count, and settings
-    List {
-        /// Output in CSV format for piping to other tools
-        #[arg(long, conflicts_with = "json")]
-        csv: bool,
-    },
+    List,
     /// Add a new column (inserted before the first hidden column by default)
     Add {
         /// Column display name
@@ -303,11 +285,7 @@ enum ColAction {
 #[derive(Subcommand)]
 enum TemplateAction {
     /// List all templates
-    List {
-        /// Output in CSV format for piping to other tools
-        #[arg(long, conflicts_with = "json")]
-        csv: bool,
-    },
+    List,
     /// Create a new template and open in $EDITOR
     Add {
         /// Template display name
@@ -637,7 +615,7 @@ fn main() {
             json,
         ),
         Some(Command::Move { card_id, column }) => cmd_move(&cwd, &card_id, &column, json),
-        Some(Command::Tags { csv }) => cmd_tags(&cwd, json, csv),
+        Some(Command::Tags) => cmd_tags(&cwd, json),
         Some(Command::Sync) => cmd_sync(&cwd),
         Some(Command::Config { setting }) => match setting {
             ConfigSetting::Wip { column, limit } => cmd_config_wip(&cwd, &column, limit),
@@ -659,7 +637,7 @@ fn main() {
             }
         }
         Some(Command::Metrics { weeks, csv }) => cmd_metrics(&cwd, weeks, csv, json),
-        Some(Command::Trash { action, csv }) => cmd_trash(&cwd, action, json, csv),
+        Some(Command::Trash { action }) => cmd_trash(&cwd, action, json),
         Some(Command::Show { card_id }) => cmd_show(&cwd, &card_id, json),
         Some(Command::Log { stream, follow }) => cmd_log(&cwd, stream, json, follow),
         Some(Command::Archive { action }) => cmd_archive(&cwd, action, json),
@@ -1382,6 +1360,29 @@ fn cmd_add(
     Ok(())
 }
 
+/// The columns of `kando list --csv`. New ones go last, so a script that
+/// picks columns by position keeps working.
+const LIST_CSV_HEADER: [&str; 10] =
+    ["id", "column", "age", "priority", "title", "tags", "assignees", "blocked", "due", "completed"];
+
+/// One card as a row of `kando list --csv`, in the order of the header.
+fn list_csv_row(card: &Card, column_name: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+    let day = |date: chrono::NaiveDate| date.format("%Y-%m-%d").to_string();
+    vec![
+        card.id.clone(),
+        column_name.to_string(),
+        kando::board::age::format_age(card.created, now),
+        card.priority.as_str().to_string(),
+        card.title.clone(),
+        card.tags.join(";"),
+        card.assignees.join(";"),
+        card.is_blocked().to_string(),
+        card.due.map(day).unwrap_or_default(),
+        // Empty for a card that was never finished.
+        card.completed.map(|done| day(done.date_naive())).unwrap_or_default(),
+    ]
+}
+
 fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, json: bool, csv: bool) -> color_eyre::Result<()> {
     let (_ctx, board) = read_board(cwd)?;
     let today = chrono::Utc::now().date_naive();
@@ -1410,24 +1411,9 @@ fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, 
     if csv {
         let now = chrono::Utc::now();
         let rows: Vec<Vec<String>> = filtered.iter()
-            .flat_map(|(col, cards)| {
-                cards.iter().map(|card| {
-                    vec![
-                        card.id.clone(), col.name.clone(),
-                        kando::board::age::format_age(card.created, now),
-                        card.priority.as_str().to_string(),
-                        card.title.clone(), card.tags.join(";"),
-                        card.assignees.join(";"),
-                        card.is_blocked().to_string(),
-                        card.due.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
-                    ]
-                })
-            })
+            .flat_map(|(col, cards)| cards.iter().map(|card| list_csv_row(card, &col.name, now)))
             .collect();
-        return print_csv(
-            &["id", "column", "age", "priority", "title", "tags", "assignees", "blocked", "due"],
-            &rows,
-        );
+        return print_csv(&LIST_CSV_HEADER, &rows);
     }
 
     let now = chrono::Utc::now();
@@ -1526,20 +1512,13 @@ fn cmd_move(cwd: &Path, card_id: &str, target: &str, json: bool) -> color_eyre::
     Ok(())
 }
 
-fn cmd_tags(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()> {
+fn cmd_tags(cwd: &Path, json: bool) -> color_eyre::Result<()> {
     let (_ctx, board) = read_board(cwd)?;
     let tags = board.all_tags();
 
     if json {
         let entries: Vec<TagEntry> = tags.into_iter().map(|(tag, count)| TagEntry { tag, count }).collect();
         return print_json(&entries);
-    }
-
-    if csv {
-        let rows: Vec<Vec<String>> = tags.iter()
-            .map(|(tag, count)| vec![tag.clone(), count.to_string()])
-            .collect();
-        return print_csv(&["tag", "count"], &rows);
     }
 
     if tags.is_empty() {
@@ -2454,7 +2433,7 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
     Ok(errors)
 }
 
-fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool, csv: bool) -> color_eyre::Result<()> {
+fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool) -> color_eyre::Result<()> {
     use kando::board::storage::{load_trash, restore_card};
 
     let access = if action.is_some() { Access::Write } else { Access::Read };
@@ -2470,13 +2449,6 @@ fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool, csv: bool) -> 
 
             if json {
                 return print_json(&entries);
-            }
-
-            if csv {
-                let rows: Vec<Vec<String>> = entries.iter()
-                    .map(|e| vec![e.id.clone(), e.title.clone(), e.from_column.clone(), e.deleted.clone()])
-                    .collect();
-                return print_csv(&["id", "title", "from_column", "deleted"], &rows);
             }
 
             if entries.is_empty() {
@@ -2624,14 +2596,14 @@ fn cmd_show(cwd: &Path, card_id: &str, json: bool) -> color_eyre::Result<()> {
 }
 
 fn cmd_archive(cwd: &Path, action: Option<ArchiveAction>, json: bool) -> color_eyre::Result<()> {
-    match action.unwrap_or(ArchiveAction::List { csv: false }) {
-        ArchiveAction::List { csv } => cmd_archive_list(cwd, json, csv),
-        ArchiveAction::Search { query, csv } => cmd_archive_search(cwd, query.as_deref().unwrap_or(""), json, csv),
+    match action.unwrap_or(ArchiveAction::List) {
+        ArchiveAction::List => cmd_archive_list(cwd, json),
+        ArchiveAction::Search { query } => cmd_archive_search(cwd, query.as_deref().unwrap_or(""), json),
         ArchiveAction::Restore { card_id, column } => cmd_archive_restore(cwd, &card_id, &column, json),
     }
 }
 
-fn cmd_archive_list(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()> {
+fn cmd_archive_list(cwd: &Path, json: bool) -> color_eyre::Result<()> {
     use std::io::{BufWriter, ErrorKind, Write};
     use chrono::Utc;
 
@@ -2646,16 +2618,6 @@ fn cmd_archive_list(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()>
             .map(|card| CardEntry::from_card(card, &archive_col.name, &archive_col.slug))
             .collect();
         return print_json(&entries);
-    }
-
-    if csv {
-        let now = Utc::now();
-        let rows: Vec<Vec<String>> = archive_col.cards.iter().map(|card| {
-            let age_start = card.completed.unwrap_or(card.updated);
-            let age_days = (now - age_start).num_days().max(0);
-            vec![card.id.clone(), card.title.clone(), age_start.format("%Y-%m-%d").to_string(), age_days.to_string()]
-        }).collect();
-        return print_csv(&["id", "title", "completed", "days_ago"], &rows);
     }
 
     if archive_col.cards.is_empty() {
@@ -2696,7 +2658,7 @@ fn cmd_archive_list(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()>
     Ok(())
 }
 
-fn cmd_archive_search(cwd: &Path, query: &str, json: bool, csv: bool) -> color_eyre::Result<()> {
+fn cmd_archive_search(cwd: &Path, query: &str, json: bool) -> color_eyre::Result<()> {
     use std::io::{BufWriter, ErrorKind, Write};
     use chrono::Utc;
 
@@ -2720,16 +2682,6 @@ fn cmd_archive_search(cwd: &Path, query: &str, json: bool, csv: bool) -> color_e
             .map(|card| CardEntry::from_card(card, &archive_col.name, &archive_col.slug))
             .collect();
         return print_json(&entries);
-    }
-
-    if csv {
-        let now = Utc::now();
-        let rows: Vec<Vec<String>> = matches.iter().map(|card| {
-            let age_start = card.completed.unwrap_or(card.updated);
-            let age_days = (now - age_start).num_days().max(0);
-            vec![card.id.clone(), card.title.clone(), age_start.format("%Y-%m-%d").to_string(), age_days.to_string()]
-        }).collect();
-        return print_csv(&["id", "title", "completed", "days_ago"], &rows);
     }
 
     if matches.is_empty() {
@@ -2847,8 +2799,8 @@ fn resolve_col_cli(board: &kando::board::Board, query: &str) -> color_eyre::Resu
 }
 
 fn cmd_col_cli(cwd: &Path, action: Option<ColAction>, json: bool) -> color_eyre::Result<()> {
-    match action.unwrap_or(ColAction::List { csv: false }) {
-        ColAction::List { csv } => cmd_col_list(cwd, json, csv),
+    match action.unwrap_or(ColAction::List) {
+        ColAction::List => cmd_col_list(cwd, json),
         ColAction::Add { name, after } => cmd_col_add(cwd, &name, after.as_deref(), json),
         ColAction::Remove { column, move_to } => cmd_col_remove(cwd, &column, move_to.as_deref(), json),
         ColAction::Rename { column, new_name } => cmd_col_rename(cwd, &column, &new_name, json),
@@ -2858,7 +2810,7 @@ fn cmd_col_cli(cwd: &Path, action: Option<ColAction>, json: bool) -> color_eyre:
     }
 }
 
-fn cmd_col_list(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()> {
+fn cmd_col_list(cwd: &Path, json: bool) -> color_eyre::Result<()> {
     let (_ctx, board) = read_board(cwd)?;
 
     if json {
@@ -2873,18 +2825,6 @@ fn cmd_col_list(cwd: &Path, json: bool, csv: bool) -> color_eyre::Result<()> {
             }
         }).collect();
         return print_json(&entries);
-    }
-
-    if csv {
-        let rows: Vec<Vec<String>> = board.columns.iter().enumerate().map(|(i, col)| {
-            let wip = col.wip_limit.map_or(String::new(), |n| n.to_string());
-            vec![
-                (i + 1).to_string(), col.name.clone(), col.slug.clone(),
-                col.cards.len().to_string(), wip,
-                col.hidden.to_string(),
-            ]
-        }).collect();
-        return print_csv(&["position", "name", "slug", "cards", "wip_limit", "hidden"], &rows);
     }
 
     println!("\nColumns ({} total):", board.columns.len());
@@ -3573,15 +3513,14 @@ fn cmd_template_cli(cwd: &Path, action: Option<TemplateAction>, json: bool) -> c
     use kando::board::{generate_template_slug, slug_to_name, Template};
 
     let access = match action {
-        None | Some(TemplateAction::List { .. }) => Access::Read,
+        None | Some(TemplateAction::List) => Access::Read,
         _ => Access::Write,
     };
     let (ctx, mut sync, mut lock) = resolve_and_sync(cwd, access)?;
     let kando_dir = &ctx.kando_dir;
 
     match action {
-        None | Some(TemplateAction::List { .. }) => {
-            let csv_mode = matches!(action, Some(TemplateAction::List { csv: true }));
+        None | Some(TemplateAction::List) => {
             let templates = load_templates(kando_dir);
             drop(lock);
 
@@ -3608,24 +3547,6 @@ fn cmd_template_cli(cwd: &Path, action: Option<TemplateAction>, json: bool) -> c
                     due_offset_days: t.due_offset_days,
                 }).collect();
                 return print_json(&entries);
-            }
-
-            if csv_mode {
-                let rows: Vec<Vec<String>> = templates.iter().map(|(slug, t)| {
-                    vec![
-                        slug.clone(),
-                        slug_to_name(slug),
-                        t.priority.as_str().to_string(),
-                        t.tags.join(";"),
-                        t.assignees.join(";"),
-                        t.blocked.is_some().to_string(),
-                        t.due_offset_days.map(|d| d.to_string()).unwrap_or_default(),
-                    ]
-                }).collect();
-                return print_csv(
-                    &["slug", "name", "priority", "tags", "assignees", "blocked", "due_offset_days"],
-                    &rows,
-                );
             }
 
             if templates.is_empty() {
@@ -5064,21 +4985,21 @@ mod tests {
     #[test]
     fn cmd_archive_list_no_kando_dir_returns_err() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(cmd_archive_list(dir.path(), false, false).is_err());
+        assert!(cmd_archive_list(dir.path(), false).is_err());
     }
 
     #[test]
     fn cmd_archive_list_empty_archive_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_archive_list(dir.path(), false, false).is_ok());
+        assert!(cmd_archive_list(dir.path(), false).is_ok());
     }
 
     #[test]
     fn cmd_archive_list_with_cards_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path());
-        assert!(cmd_archive_list(dir.path(), false, false).is_ok());
+        assert!(cmd_archive_list(dir.path(), false).is_ok());
     }
 
     #[test]
@@ -5092,7 +5013,7 @@ mod tests {
         board.columns[archive_idx].cards[card_idx].completed =
             Some(chrono::Utc::now() - chrono::Duration::days(30));
         save_board(&kando_dir, &board).unwrap();
-        assert!(cmd_archive_list(dir.path(), false, false).is_ok());
+        assert!(cmd_archive_list(dir.path(), false).is_ok());
     }
 
     #[test]
@@ -5100,7 +5021,7 @@ mod tests {
         // Card with completed = None should fall back to updated for display date.
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path()); // card has no completed set
-        assert!(cmd_archive_list(dir.path(), false, false).is_ok());
+        assert!(cmd_archive_list(dir.path(), false).is_ok());
     }
 
     #[test]
@@ -5116,7 +5037,7 @@ mod tests {
         let long_title = "A".repeat(39) + "日本語テスト"; // > 40 chars total
         board.columns[archive_idx].cards.push(Card::new(id, long_title));
         save_board(&kando_dir, &board).unwrap();
-        assert!(cmd_archive_list(dir.path(), false, false).is_ok(), "long unicode title must not panic");
+        assert!(cmd_archive_list(dir.path(), false).is_ok(), "long unicode title must not panic");
     }
 
     // ── cmd_archive_search tests ──
@@ -5124,14 +5045,14 @@ mod tests {
     #[test]
     fn cmd_archive_search_no_kando_dir_returns_err() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(cmd_archive_search(dir.path(), "query", false, false).is_err());
+        assert!(cmd_archive_search(dir.path(), "query", false).is_err());
     }
 
     #[test]
     fn cmd_archive_search_title_match_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path()); // title: "Archived task"
-        assert!(cmd_archive_search(dir.path(), "Archived", false, false).is_ok());
+        assert!(cmd_archive_search(dir.path(), "Archived", false).is_ok());
     }
 
     #[test]
@@ -5147,7 +5068,7 @@ mod tests {
         card.body = "Unique body keyword xyzzy".into();
         board.columns[archive_idx].cards.push(card);
         save_board(&kando_dir, &board).unwrap();
-        assert!(cmd_archive_search(dir.path(), "xyzzy", false, false).is_ok());
+        assert!(cmd_archive_search(dir.path(), "xyzzy", false).is_ok());
     }
 
     #[test]
@@ -5155,7 +5076,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path());
         // Non-matching query: should print "No archived cards match" and return Ok
-        assert!(cmd_archive_search(dir.path(), "zzznomatch", false, false).is_ok());
+        assert!(cmd_archive_search(dir.path(), "zzznomatch", false).is_ok());
     }
 
     #[test]
@@ -5163,7 +5084,7 @@ mod tests {
         // Empty query should list all cards without error
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path());
-        assert!(cmd_archive_search(dir.path(), "", false, false).is_ok());
+        assert!(cmd_archive_search(dir.path(), "", false).is_ok());
     }
 
     #[test]
@@ -5171,7 +5092,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
         // Empty archive + empty query → "Archive is empty."
-        assert!(cmd_archive_search(dir.path(), "", false, false).is_ok());
+        assert!(cmd_archive_search(dir.path(), "", false).is_ok());
     }
 
     #[test]
@@ -5179,7 +5100,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path()); // title: "Archived task"
         // Uppercase query should still match lowercase title substring
-        assert!(cmd_archive_search(dir.path(), "ARCHIVED", false, false).is_ok());
+        assert!(cmd_archive_search(dir.path(), "ARCHIVED", false).is_ok());
     }
 
     // ── cmd_archive_restore tests ──
@@ -5397,13 +5318,13 @@ mod tests {
     #[test]
     fn cmd_col_list_no_kando_dir_returns_err() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(cmd_col_list(dir.path(), false, false).is_err());
+        assert!(cmd_col_list(dir.path(), false).is_err());
     }
 
     #[test]
     fn cmd_col_list_returns_ok_with_board() {
         let (dir, _) = board_for_col_tests();
-        assert!(cmd_col_list(dir.path(), false, false).is_ok());
+        assert!(cmd_col_list(dir.path(), false).is_ok());
     }
 
     // ── cmd_col_add ──
@@ -6336,14 +6257,14 @@ mod tests {
     fn cmd_tags_json_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_tags(dir.path(), true, false).is_ok());
+        assert!(cmd_tags(dir.path(), true).is_ok());
     }
 
     #[test]
     fn cmd_tags_json_with_tags_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_card(dir.path());
-        assert!(cmd_tags(dir.path(), true, false).is_ok());
+        assert!(cmd_tags(dir.path(), true).is_ok());
     }
 
     #[test]
@@ -6467,7 +6388,7 @@ mod tests {
     fn cmd_trash_list_json_empty_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_trash(dir.path(), None, true, false).is_ok());
+        assert!(cmd_trash(dir.path(), None, true).is_ok());
     }
 
     #[test]
@@ -6475,14 +6396,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, id) = setup_board_with_card(dir.path());
         cmd_delete(dir.path(), &id, false).unwrap();
-        assert!(cmd_trash(dir.path(), None, true, false).is_ok());
+        assert!(cmd_trash(dir.path(), None, true).is_ok());
     }
 
     #[test]
     fn cmd_trash_purge_json_empty_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_trash(dir.path(), Some(TrashAction::Purge), true, false).is_ok());
+        assert!(cmd_trash(dir.path(), Some(TrashAction::Purge), true).is_ok());
     }
 
     #[test]
@@ -6490,35 +6411,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, id) = setup_board_with_card(dir.path());
         cmd_delete(dir.path(), &id, false).unwrap();
-        assert!(cmd_trash(dir.path(), Some(TrashAction::Restore { card_id: id }), true, false).is_ok());
+        assert!(cmd_trash(dir.path(), Some(TrashAction::Restore { card_id: id }), true).is_ok());
     }
 
     #[test]
     fn cmd_archive_list_json_empty_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_archive_list(dir.path(), true, false).is_ok());
+        assert!(cmd_archive_list(dir.path(), true).is_ok());
     }
 
     #[test]
     fn cmd_archive_list_json_with_cards_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path());
-        assert!(cmd_archive_list(dir.path(), true, false).is_ok());
+        assert!(cmd_archive_list(dir.path(), true).is_ok());
     }
 
     #[test]
     fn cmd_archive_search_json_match_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path());
-        assert!(cmd_archive_search(dir.path(), "Archived", true, false).is_ok());
+        assert!(cmd_archive_search(dir.path(), "Archived", true).is_ok());
     }
 
     #[test]
     fn cmd_archive_search_json_no_match_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_archived_card(dir.path());
-        assert!(cmd_archive_search(dir.path(), "nonexistent", true, false).is_ok());
+        assert!(cmd_archive_search(dir.path(), "nonexistent", true).is_ok());
     }
 
     #[test]
@@ -6532,7 +6453,7 @@ mod tests {
     fn cmd_col_list_json_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_col_list(dir.path(), true, false).is_ok());
+        assert!(cmd_col_list(dir.path(), true).is_ok());
     }
 
     #[test]
@@ -6575,46 +6496,48 @@ mod tests {
     // ── Command-level CSV tests ──
 
     #[test]
+    fn csv_is_only_offered_by_list_and_metrics() {
+        for with_csv in [&["kando", "list", "--csv"][..], &["kando", "metrics", "--csv"]] {
+            assert!(Cli::try_parse_from(with_csv).is_ok(), "{with_csv:?}");
+        }
+        let without_csv: [&[&str]; 6] = [
+            &["kando", "tags", "--csv"],
+            &["kando", "trash", "--csv"],
+            &["kando", "col", "list", "--csv"],
+            &["kando", "archive", "list", "--csv"],
+            &["kando", "archive", "search", "x", "--csv"],
+            &["kando", "template", "list", "--csv"],
+        ];
+        for args in without_csv {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+            // The same command without the flag is still there.
+            assert!(Cli::try_parse_from(&args[..args.len() - 1]).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn list_csv_ends_with_the_day_a_card_was_completed() {
+        assert_eq!(LIST_CSV_HEADER.last(), Some(&"completed"));
+        let now = chrono::Utc::now();
+        let mut card = Card::new("7".into(), "Done task".into());
+
+        let open = list_csv_row(&card, "Backlog", now);
+        assert_eq!(open.len(), LIST_CSV_HEADER.len());
+        assert_eq!(open.last().map(String::as_str), Some(""), "a card that was never finished");
+
+        card.completed = Some("2026-03-09T23:30:00Z".parse().unwrap());
+        let done = list_csv_row(&card, "Archive", now);
+        assert_eq!(done.last().map(String::as_str), Some("2026-03-09"));
+        // The columns that were there before have not moved.
+        assert_eq!(&done[..2], ["7", "Archive"]);
+        assert_eq!(done[4], "Done task");
+    }
+
+    #[test]
     fn cmd_list_csv_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         setup_board_with_card(dir.path());
         assert!(cmd_list(dir.path(), None, None, false, false, true).is_ok());
-    }
-
-    #[test]
-    fn cmd_tags_csv_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        setup_board_with_card(dir.path());
-        assert!(cmd_tags(dir.path(), false, true).is_ok());
-    }
-
-    #[test]
-    fn cmd_trash_csv_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_, id) = setup_board_with_card(dir.path());
-        cmd_delete(dir.path(), &id, false).unwrap();
-        assert!(cmd_trash(dir.path(), None, false, true).is_ok());
-    }
-
-    #[test]
-    fn cmd_archive_list_csv_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        setup_board_with_archived_card(dir.path());
-        assert!(cmd_archive_list(dir.path(), false, true).is_ok());
-    }
-
-    #[test]
-    fn cmd_archive_search_csv_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        setup_board_with_archived_card(dir.path());
-        assert!(cmd_archive_search(dir.path(), "Archived", false, true).is_ok());
-    }
-
-    #[test]
-    fn cmd_col_list_csv_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_col_list(dir.path(), false, true).is_ok());
     }
 
     #[test]
@@ -6660,20 +6583,6 @@ mod tests {
     }
 
     #[test]
-    fn cmd_tags_csv_empty_board_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_tags(dir.path(), false, true).is_ok());
-    }
-
-    #[test]
-    fn cmd_trash_csv_empty_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_trash(dir.path(), None, false, true).is_ok());
-    }
-
-    #[test]
     fn cmd_metrics_csv_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
@@ -6694,17 +6603,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
         assert!(cmd_template_cli(dir.path(), None, true).is_ok());
-    }
-
-    #[test]
-    fn cmd_template_list_csv_empty_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        kando::board::storage::init_board(dir.path(), "Test", None).unwrap();
-        assert!(cmd_template_cli(
-            dir.path(),
-            Some(TemplateAction::List { csv: true }),
-            false,
-        ).is_ok());
     }
 
     fn create_test_template(kando_dir: &Path, name: &str) -> String {
