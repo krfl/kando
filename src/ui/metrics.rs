@@ -6,7 +6,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::theme::Theme;
-use kando::board::metrics::compute_metrics;
+use kando::board::metrics::compute_metrics_local;
 use kando::board::Board;
 
 pub fn render_metrics(f: &mut Frame, area: Rect, board: &Board, scroll: &mut u16, _now: DateTime<Utc>, kando_dir: &std::path::Path) {
@@ -28,7 +28,7 @@ pub fn render_metrics(f: &mut Frame, area: Rect, board: &Board, scroll: &mut u16
         return;
     }
 
-    let metrics = compute_metrics(board, None, Some(kando_dir));
+    let metrics = compute_metrics_local(board, None, Some(kando_dir));
 
     let heading = Style::default()
         .fg(Theme::FG)
@@ -48,7 +48,7 @@ pub fn render_metrics(f: &mut Frame, area: Rect, board: &Board, scroll: &mut u16
         Line::from(""),
         Line::from(vec![
             Span::styled("  Since:           ", label),
-            Span::styled(metrics.since.format("%Y-%m-%d").to_string(), value),
+            Span::styled(kando::board::localtime::day(metrics.since).to_string(), value),
         ]),
         Line::from(vec![
             Span::styled("  Total completed: ", label),

@@ -44,7 +44,7 @@ pub fn staleness(card: &Card, policies: &Policies, now: DateTime<Utc>) -> Stalen
 
 /// Classify a card's staleness as a human-readable label for the filter picker.
 ///
-/// - `"new"`: created today (same UTC day)
+/// - `"new"`: created today, on this machine's calendar
 /// - `"normal"`: fresh but not new
 /// - `"stale"`: past the bubble-up threshold
 /// - `"very stale"`: past 2× the bubble-up threshold
@@ -53,7 +53,7 @@ pub fn card_staleness_label(card: &Card, policies: &Policies, now: DateTime<Utc>
         Staleness::VeryStale => "very stale",
         Staleness::Stale => "stale",
         Staleness::Fresh => {
-            if card.created.date_naive() == now.date_naive() {
+            if super::localtime::same_day(card.created, now) {
                 "new"
             } else {
                 "normal"
@@ -1076,17 +1076,19 @@ mod tests {
     }
 
     #[test]
-    fn card_staleness_label_utc_day_boundary() {
-        // Card created just before midnight, now is just after midnight → different UTC days
-        let created = Utc.with_ymd_and_hms(2025, 6, 14, 23, 59, 59).unwrap();
-        let now = Utc.with_ymd_and_hms(2025, 6, 15, 0, 0, 1).unwrap();
+    fn card_staleness_label_day_boundary() {
+        // Created just before midnight on this machine. Now is just after
+        // it, so the two are on different days here.
+        use chrono::Local;
+        let created = Local.with_ymd_and_hms(2025, 6, 14, 23, 59, 59).unwrap().with_timezone(&Utc);
+        let now = Local.with_ymd_and_hms(2025, 6, 15, 0, 0, 1).unwrap().with_timezone(&Utc);
         let policies = Policies { stale_days: 7, ..Default::default() };
         let card = Card {
             created,
             updated: created,
             ..Card::new("1".into(), "Test".into())
         };
-        // Card is only 2 seconds old but created on a different UTC day → "normal" not "new"
+        // Card is only 2 seconds old but was created yesterday → "normal" not "new"
         assert_eq!(card_staleness_label(&card, &policies, now), "normal");
     }
 }

@@ -108,7 +108,28 @@ struct MoveEvent {
 }
 
 /// Compute board metrics, optionally filtered to cards completed after `since`.
+///
+/// The weeks are UTC weeks, so the numbers are the same on every machine.
+/// This is the one for `--json` and `--csv`.
 pub fn compute_metrics(board: &Board, since: Option<DateTime<Utc>>, kando_dir: Option<&Path>) -> BoardMetrics {
+    compute_metrics_in(board, since, kando_dir, &Utc)
+}
+
+/// [`compute_metrics`] with the weeks of this machine's time zone. This is
+/// the one for what a person reads: a card finished early on Monday counts
+/// for the week that starts on that Monday in their zone.
+pub fn compute_metrics_local(board: &Board, since: Option<DateTime<Utc>>, kando_dir: Option<&Path>) -> BoardMetrics {
+    compute_metrics_in(board, since, kando_dir, &chrono::Local)
+}
+
+/// [`compute_metrics`] with the weeks of `zone`.
+pub fn compute_metrics_in<Tz: chrono::TimeZone>(
+    board: &Board,
+    since: Option<DateTime<Utc>>,
+    kando_dir: Option<&Path>,
+    zone: &Tz,
+) -> BoardMetrics {
+    let week_of = |time: DateTime<Utc>| super::localtime::day_in(time, zone).iso_week();
     let now = Utc::now();
 
     // 1. WIP per column with limits and active status
@@ -175,7 +196,7 @@ pub fn compute_metrics(board: &Board, since: Option<DateTime<Utc>>, kando_dir: O
     let mut week_counts: BTreeMap<IsoWeek, u32> = BTreeMap::new();
     for card in &done_cards {
         if let Some(completed) = card.completed {
-            let week = completed.date_naive().iso_week();
+            let week = week_of(completed);
             *week_counts.entry(week).or_insert(0) += 1;
         }
     }
@@ -201,7 +222,7 @@ pub fn compute_metrics(board: &Board, since: Option<DateTime<Utc>>, kando_dir: O
     for col in &board.columns {
         for card in &col.cards {
             if card.created >= effective_since {
-                let week = card.created.date_naive().iso_week();
+                let week = week_of(card.created);
                 *arrival_counts.entry(week).or_insert(0) += 1;
             }
         }
@@ -616,7 +637,7 @@ pub fn format_text(metrics: &BoardMetrics) -> String {
     let mut out = String::new();
 
     // Summary
-    out.push_str(&format!("Board Metrics (since {})\n", metrics.since.format("%Y-%m-%d")));
+    out.push_str(&format!("Board Metrics (since {})\n", super::localtime::day(metrics.since)));
     out.push_str(&format!("Total completed: {}\n", metrics.total_completed));
     out.push('\n');
 
@@ -838,6 +859,27 @@ mod tests {
         c.updated = completed;
         c.completed = Some(completed);
         c
+    }
+
+    #[test]
+    fn a_card_finished_around_midnight_on_sunday_counts_for_the_week_of_the_zone() {
+        // Sunday 23:30 in UTC, which is Monday 01:30 two hours further east.
+        let late_on_sunday: DateTime<Utc> = "2026-12-06T23:30:00Z".parse().unwrap();
+        let created = late_on_sunday - chrono::TimeDelta::days(1);
+        let board = make_board(vec![make_column("done", "Done", vec![
+            card_completed_at("1", created, late_on_sunday),
+        ])]);
+        let since = Some(created - chrono::TimeDelta::days(30));
+        let ahead = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+
+        let in_utc = compute_metrics(&board, since, None);
+        assert_eq!(in_utc.throughput_per_week, vec![("2026-W49".to_string(), 1)]);
+        assert_eq!(in_utc.arrival_per_week, vec![("2026-W49".to_string(), 1)]);
+
+        let further_east = compute_metrics_in(&board, since, None, &ahead);
+        assert_eq!(further_east.throughput_per_week, vec![("2026-W50".to_string(), 1)]);
+        // Made on Saturday 23:30 in UTC, which is still Sunday further east.
+        assert_eq!(further_east.arrival_per_week, vec![("2026-W49".to_string(), 1)]);
     }
 
     fn card_started_completed(id: &str, created: DateTime<Utc>, started: DateTime<Utc>, completed: DateTime<Utc>) -> Card {

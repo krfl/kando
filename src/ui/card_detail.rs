@@ -12,13 +12,14 @@ use super::theme::{Icons, Theme};
 use kando::board::age::{format_age, staleness};
 use kando::board::{Card, Policies};
 use chrono::{DateTime, Utc};
+use kando::board::localtime;
 
 pub fn render_card_detail(f: &mut Frame, area: Rect, card: &Card, policies: &Policies, scroll: &mut u16, now: DateTime<Utc>, icons: &Icons) {
 
     let panel_area = super::overlay_rect(area);
 
     let stale = staleness(card, policies, now);
-    let is_overdue = card.is_overdue(now.date_naive());
+    let is_overdue = card.is_overdue(localtime::day(now));
     let border_style = card_border_style(card.is_blocked(), is_overdue, true, stale, false);
 
     let title = Line::from(Span::styled(
@@ -126,7 +127,7 @@ pub fn render_card_detail(f: &mut Frame, area: Rect, card: &Card, policies: &Pol
     lines.push(Line::from(vec![
         Span::styled("Created:  ", Theme::dim_style()),
         Span::styled(
-            card.created.format("%Y-%m-%d %H:%M").to_string(),
+            localtime::minute(card.created),
             Theme::dim_style(),
         ),
     ]));
@@ -135,7 +136,7 @@ pub fn render_card_detail(f: &mut Frame, area: Rect, card: &Card, policies: &Pol
         lines.push(Line::from(vec![
             Span::styled("Started:  ", Theme::dim_style()),
             Span::styled(
-                started.format("%Y-%m-%d %H:%M").to_string(),
+                localtime::minute(started),
                 Theme::dim_style(),
             ),
         ]));
@@ -144,7 +145,7 @@ pub fn render_card_detail(f: &mut Frame, area: Rect, card: &Card, policies: &Pol
     lines.push(Line::from(vec![
         Span::styled("Updated:  ", Theme::dim_style()),
         Span::styled(
-            card.updated.format("%Y-%m-%d %H:%M").to_string(),
+            localtime::minute(card.updated),
             Theme::dim_style(),
         ),
     ]));
@@ -153,7 +154,7 @@ pub fn render_card_detail(f: &mut Frame, area: Rect, card: &Card, policies: &Pol
         lines.push(Line::from(vec![
             Span::styled("Done:     ", Theme::dim_style()),
             Span::styled(
-                completed.format("%Y-%m-%d %H:%M").to_string(),
+                localtime::minute(completed),
                 Theme::dim_style(),
             ),
         ]));

@@ -1286,7 +1286,7 @@ fn cmd_add(
             card.assignees = tmpl.assignees.clone();
             card.blocked = tmpl.blocked.clone();
             if let Some(offset) = tmpl.due_offset_days {
-                let today = chrono::Utc::now().date_naive();
+                let today = kando::board::localtime::today();
                 card.due = today.checked_add_days(chrono::Days::new(offset as u64));
             }
             card.body = tmpl.body.clone();
@@ -1385,7 +1385,13 @@ fn list_csv_row(card: &Card, column_name: &str, now: chrono::DateTime<chrono::Ut
 
 fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, json: bool, csv: bool) -> color_eyre::Result<()> {
     let (_ctx, board) = read_board(cwd)?;
-    let today = chrono::Utc::now().date_naive();
+    // A person asks what is overdue where they are. A script gets the same
+    // cards on every machine, so for it the day is the UTC day.
+    let today = if json || csv {
+        chrono::Utc::now().date_naive()
+    } else {
+        kando::board::localtime::today()
+    };
 
     // Collect filtered cards per column (shared by JSON, CSV, and human output).
     let filtered: Vec<(&kando::board::Column, Vec<&Card>)> = board.columns.iter()
@@ -1447,7 +1453,7 @@ fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, 
             };
             let assignees = card.assignees.join(", ");
             let blocked = if card.is_blocked() { " [blocked]" } else { "" };
-            let due = if card.is_overdue(now.date_naive()) {
+            let due = if card.is_overdue(today) {
                 format!(" [overdue {}]", card.due.unwrap().format("%Y-%m-%d"))
             } else if let Some(d) = card.due {
                 format!(" [due {}]", d.format("%Y-%m-%d"))
@@ -2433,6 +2439,14 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
     Ok(errors)
 }
 
+/// When a card was trashed, for a person to read. The trash keeps the time
+/// in UTC. A time that cannot be read is shown as it is.
+fn when_deleted(stored: &str) -> String {
+    stored
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .map_or_else(|_| stored.to_string(), kando::board::localtime::minute)
+}
+
 fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool) -> color_eyre::Result<()> {
     use kando::board::storage::{load_trash, restore_card};
 
@@ -2461,7 +2475,7 @@ fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool) -> color_eyre:
             for entry in &entries {
                 println!(
                     "  {:<6} {:<30} from {}  ({})",
-                    entry.id, entry.title, entry.from_column, entry.deleted
+                    entry.id, entry.title, entry.from_column, when_deleted(&entry.deleted)
                 );
             }
             println!("\nRestore with: kando trash restore <card-id>");
@@ -2537,7 +2551,13 @@ fn cmd_metrics(cwd: &Path, weeks: Option<u32>, csv: bool, json: bool) -> color_e
     let (ctx, board) = read_board(cwd)?;
     let kando_dir = &ctx.kando_dir;
     let since = weeks.map(|w| chrono::Utc::now() - chrono::TimeDelta::weeks(w as i64));
-    let metrics = kando::board::metrics::compute_metrics(&board, since, Some(kando_dir));
+    // A script gets UTC weeks, the same on every machine. A person gets
+    // the weeks of their own calendar.
+    let metrics = if json || csv {
+        kando::board::metrics::compute_metrics(&board, since, Some(kando_dir))
+    } else {
+        kando::board::metrics::compute_metrics_local(&board, since, Some(kando_dir))
+    };
 
     if json {
         return print_json(&metrics);
@@ -2636,7 +2656,7 @@ fn cmd_archive_list(cwd: &Path, json: bool) -> color_eyre::Result<()> {
     for card in &archive_col.cards {
         let age_start = card.completed.unwrap_or(card.updated);
         let age_days = (now - age_start).num_days().max(0);
-        let date_str = age_start.format("%Y-%m-%d").to_string();
+        let date_str = kando::board::localtime::day(age_start).to_string();
         match writeln!(
             out,
             "  {:<6}  {:<40}  completed {}  ({} days ago)",
@@ -2699,7 +2719,7 @@ fn cmd_archive_search(cwd: &Path, query: &str, json: bool) -> color_eyre::Result
     for card in matches {
         let age_start = card.completed.unwrap_or(card.updated);
         let age_days = (now - age_start).num_days().max(0);
-        let date_str = age_start.format("%Y-%m-%d").to_string();
+        let date_str = kando::board::localtime::day(age_start).to_string();
         match writeln!(
             out,
             "  {:<6}  {:<40}  completed {}  ({} days ago)",
@@ -6702,6 +6722,7 @@ mod tests {
         let slug = generate_template_slug("Bug", &[]);
         save_template(&kando_dir, &slug, &tmpl).unwrap();
 
+        let today_before = kando::board::localtime::today();
         cmd_add(dir.path(), "Login crash", vec![], vec![], None, None, Some("bug"), None, false).unwrap();
         let board = load_board(&kando_dir).unwrap();
         let card = &board.columns[0].cards[0];
@@ -6709,10 +6730,11 @@ mod tests {
         assert_eq!(card.tags, vec!["bug"]);
         assert_eq!(card.assignees, vec!["alice"]);
         assert!(card.is_blocked());
-        // due_offset_days=7 means today + 7 days
-        let expected_due = chrono::Utc::now().date_naive()
-            .checked_add_days(chrono::Days::new(7)).unwrap();
-        assert_eq!(card.due, Some(expected_due));
+        // due_offset_days=7 means today + 7 days. Midnight may pass while
+        // the test runs, so "today" is read before and after.
+        let in_a_week = |day: chrono::NaiveDate| day.checked_add_days(chrono::Days::new(7));
+        let due_after = in_a_week(kando::board::localtime::today());
+        assert!(card.due == in_a_week(today_before) || card.due == due_after, "{:?}", card.due);
         // Body trailing newline is trimmed by parse_frontmatter on card reload
         assert_eq!(card.body, "## Steps\n\n## Expected");
     }
