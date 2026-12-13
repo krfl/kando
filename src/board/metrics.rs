@@ -616,7 +616,7 @@ pub fn format_text(metrics: &BoardMetrics) -> String {
     let mut out = String::new();
 
     // Summary
-    out.push_str(&format!("Board Metrics (since {})\n", metrics.since.format("%Y-%m-%d")));
+    out.push_str(&format!("Board Metrics (since {})\n", super::localtime::day(metrics.since)));
     out.push_str(&format!("Total completed: {}\n", metrics.total_completed));
     out.push('\n');
 

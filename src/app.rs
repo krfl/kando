@@ -3342,7 +3342,7 @@ fn handle_input_confirm(
                     card.assignees = tmpl.assignees.clone();
                     card.blocked = tmpl.blocked;
                     if let Some(offset) = tmpl.due_offset_days {
-                        let today = chrono::Utc::now().date_naive();
+                        let today = kando::board::localtime::today();
                         card.due = today.checked_add_days(chrono::Days::new(offset as u64));
                     }
                     card.body = tmpl.body.clone();
@@ -3840,7 +3840,7 @@ fn handle_input_confirm(
                 }
                 PickerTarget::DueDate => {
                     if let Some((choice, _)) = items.get(selected) {
-                        let today = chrono::Utc::now().date_naive();
+                        let today = kando::board::localtime::today();
                         match choice.as_str() {
                             "custom" => {
                                 state.mode = Mode::Input {

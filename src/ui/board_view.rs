@@ -15,6 +15,7 @@ use crate::app::AppState;
 use kando::board::age::{format_age, staleness, Staleness};
 use kando::board::{Board, Card};
 use chrono::{DateTime, Utc};
+use kando::board::localtime;
 
 /// Total display width of an icon list, including one-space separators between items.
 pub(crate) fn total_icon_width(icons: &[(&str, Style)]) -> usize {
@@ -74,9 +75,9 @@ pub(crate) fn card_border_style(
     }
 }
 
-/// Whether a card was created on the same UTC day as `now`.
+/// Whether a card was created today, on this machine's calendar.
 pub(crate) fn is_new_card(created: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    created.date_naive() == now.date_naive()
+    localtime::same_day(created, now)
 }
 
 /// Blank columns between adjacent board columns.
@@ -348,7 +349,7 @@ fn render_compact_card(
         return;
     }
     let stale = staleness(card, policies, now);
-    let is_overdue = card.is_overdue(now.date_naive());
+    let is_overdue = card.is_overdue(localtime::day(now));
     let is_new = is_new_card(card.created, now);
 
     let mut glyphs: Vec<(&str, Style)> = Vec::new();
@@ -492,7 +493,7 @@ fn render_card(
     let stale = staleness(card, policies, now);
     let age_str = format_age(card.created, now);
     let is_new = is_new_card(card.created, now);
-    let is_overdue = card.is_overdue(now.date_naive());
+    let is_overdue = card.is_overdue(localtime::day(now));
 
     let selected_mod = if is_selected { Modifier::BOLD } else { Modifier::empty() };
 
@@ -893,6 +894,16 @@ mod tests {
 
     // ── is_new_card ─────────────────────────────────────────────────────────
 
+    /// A time of day on this machine's clock, since "today" is the day here.
+    fn on_this_machine(day: chrono::NaiveDate, hour: u32, min: u32, sec: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        chrono::Local
+            .from_local_datetime(&day.and_hms_opt(hour, min, sec).unwrap())
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
     #[test]
     fn is_new_card_created_today_is_true() {
         use chrono::NaiveDate;
@@ -906,8 +917,8 @@ mod tests {
         use chrono::NaiveDate;
         let today = NaiveDate::from_ymd_opt(2025, 6, 15).unwrap();
         let yesterday = today.pred_opt().unwrap();
-        let created = yesterday.and_hms_opt(18, 0, 0).unwrap().and_utc();
-        let now = today.and_hms_opt(9, 0, 0).unwrap().and_utc();
+        let created = on_this_machine(yesterday, 18, 0, 0);
+        let now = on_this_machine(today, 9, 0, 0);
         assert!(!is_new_card(created, now));
     }
 
@@ -915,8 +926,8 @@ mod tests {
     fn is_new_card_same_day_start_and_end() {
         use chrono::NaiveDate;
         let day = NaiveDate::from_ymd_opt(2025, 6, 15).unwrap();
-        let start = day.and_hms_opt(0, 0, 0).unwrap().and_utc();
-        let end = day.and_hms_opt(23, 59, 59).unwrap().and_utc();
+        let start = on_this_machine(day, 0, 0, 0);
+        let end = on_this_machine(day, 23, 59, 59);
         assert!(is_new_card(start, end));
     }
 
@@ -924,8 +935,8 @@ mod tests {
     fn is_new_card_one_second_across_midnight_is_false() {
         use chrono::NaiveDate;
         let day = NaiveDate::from_ymd_opt(2025, 6, 15).unwrap();
-        let before_midnight = day.and_hms_opt(23, 59, 59).unwrap().and_utc();
-        let after_midnight = day.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let before_midnight = on_this_machine(day, 23, 59, 59);
+        let after_midnight = on_this_machine(day.succ_opt().unwrap(), 0, 0, 0);
         assert!(!is_new_card(before_midnight, after_midnight));
     }
 

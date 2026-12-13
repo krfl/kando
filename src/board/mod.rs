@@ -1,5 +1,6 @@
 pub mod age;
 pub mod hooks;
+pub mod localtime;
 pub mod lock;
 pub mod metrics;
 pub mod storage;
@@ -374,7 +375,7 @@ pub fn card_is_visible(
             let label = age::card_staleness_label(card, policies, now);
             staleness_filters.iter().any(|f| f.as_str() == label)
         };
-        let overdue_ok = !overdue_filter || card.is_overdue(now.date_naive());
+        let overdue_ok = !overdue_filter || card.is_overdue(localtime::day(now));
         tag_ok && assignee_ok && staleness_ok && overdue_ok
     }
 }
@@ -1543,7 +1544,7 @@ mod tests {
         let now = fixed_now();
         let policies = Policies::default();
         let mut card = Card::new("1".into(), "Test".into());
-        card.due = Some(now.date_naive() - chrono::Days::new(1));
+        card.due = Some(localtime::day(now) - chrono::Days::new(1));
         assert!(card_is_visible(&card, None, &[], &[], &[], true, &policies, now, &matcher));
     }
 
@@ -1553,7 +1554,7 @@ mod tests {
         let now = fixed_now();
         let policies = Policies::default();
         let mut card = Card::new("1".into(), "Test".into());
-        card.due = Some(now.date_naive() + chrono::Days::new(1));
+        card.due = Some(localtime::day(now) + chrono::Days::new(1));
         assert!(!card_is_visible(&card, None, &[], &[], &[], true, &policies, now, &matcher));
     }
 
@@ -1581,7 +1582,7 @@ mod tests {
         let now = fixed_now();
         let policies = Policies::default();
         let mut card = Card::new("1".into(), "Test".into());
-        card.due = Some(now.date_naive());
+        card.due = Some(localtime::day(now));
         assert!(!card_is_visible(&card, None, &[], &[], &[], true, &policies, now, &matcher));
     }
 
@@ -1591,7 +1592,7 @@ mod tests {
         let now = fixed_now();
         let policies = Policies::default();
         let mut card = Card::new("1".into(), "Test".into());
-        card.due = Some(now.date_naive() - chrono::Days::new(1));
+        card.due = Some(localtime::day(now) - chrono::Days::new(1));
         card.tags = vec!["bug".into()];
         // Both match
         assert!(card_is_visible(&card, None, &["bug".to_string()], &[], &[], true, &policies, now, &matcher));
@@ -1605,7 +1606,7 @@ mod tests {
         let now = fixed_now();
         let policies = Policies::default();
         let mut card = Card::new("1".into(), "Test card".into());
-        card.due = Some(now.date_naive() + chrono::Days::new(1)); // not overdue
+        card.due = Some(localtime::day(now) + chrono::Days::new(1)); // not overdue
         // Text search takes precedence over overdue filter
         assert!(card_is_visible(&card, Some("test"), &[], &[], &[], true, &policies, now, &matcher));
     }

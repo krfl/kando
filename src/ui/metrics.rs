@@ -48,7 +48,7 @@ pub fn render_metrics(f: &mut Frame, area: Rect, board: &Board, scroll: &mut u16
         Line::from(""),
         Line::from(vec![
             Span::styled("  Since:           ", label),
-            Span::styled(metrics.since.format("%Y-%m-%d").to_string(), value),
+            Span::styled(kando::board::localtime::day(metrics.since).to_string(), value),
         ]),
         Line::from(vec![
             Span::styled("  Total completed: ", label),

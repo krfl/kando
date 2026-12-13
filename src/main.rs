@@ -1286,7 +1286,7 @@ fn cmd_add(
             card.assignees = tmpl.assignees.clone();
             card.blocked = tmpl.blocked.clone();
             if let Some(offset) = tmpl.due_offset_days {
-                let today = chrono::Utc::now().date_naive();
+                let today = kando::board::localtime::today();
                 card.due = today.checked_add_days(chrono::Days::new(offset as u64));
             }
             card.body = tmpl.body.clone();
@@ -1385,7 +1385,7 @@ fn list_csv_row(card: &Card, column_name: &str, now: chrono::DateTime<chrono::Ut
 
 fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, json: bool, csv: bool) -> color_eyre::Result<()> {
     let (_ctx, board) = read_board(cwd)?;
-    let today = chrono::Utc::now().date_naive();
+    let today = kando::board::localtime::today();
 
     // Collect filtered cards per column (shared by JSON, CSV, and human output).
     let filtered: Vec<(&kando::board::Column, Vec<&Card>)> = board.columns.iter()
@@ -1447,7 +1447,7 @@ fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, 
             };
             let assignees = card.assignees.join(", ");
             let blocked = if card.is_blocked() { " [blocked]" } else { "" };
-            let due = if card.is_overdue(now.date_naive()) {
+            let due = if card.is_overdue(today) {
                 format!(" [overdue {}]", card.due.unwrap().format("%Y-%m-%d"))
             } else if let Some(d) = card.due {
                 format!(" [due {}]", d.format("%Y-%m-%d"))
@@ -2433,6 +2433,14 @@ fn cmd_doctor(cwd: &Path, json: bool) -> color_eyre::Result<u32> {
     Ok(errors)
 }
 
+/// When a card was trashed, for a person to read. The trash keeps the time
+/// in UTC. A time that cannot be read is shown as it is.
+fn when_deleted(stored: &str) -> String {
+    stored
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .map_or_else(|_| stored.to_string(), kando::board::localtime::minute)
+}
+
 fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool) -> color_eyre::Result<()> {
     use kando::board::storage::{load_trash, restore_card};
 
@@ -2461,7 +2469,7 @@ fn cmd_trash(cwd: &Path, action: Option<TrashAction>, json: bool) -> color_eyre:
             for entry in &entries {
                 println!(
                     "  {:<6} {:<30} from {}  ({})",
-                    entry.id, entry.title, entry.from_column, entry.deleted
+                    entry.id, entry.title, entry.from_column, when_deleted(&entry.deleted)
                 );
             }
             println!("\nRestore with: kando trash restore <card-id>");
@@ -2636,7 +2644,7 @@ fn cmd_archive_list(cwd: &Path, json: bool) -> color_eyre::Result<()> {
     for card in &archive_col.cards {
         let age_start = card.completed.unwrap_or(card.updated);
         let age_days = (now - age_start).num_days().max(0);
-        let date_str = age_start.format("%Y-%m-%d").to_string();
+        let date_str = kando::board::localtime::day(age_start).to_string();
         match writeln!(
             out,
             "  {:<6}  {:<40}  completed {}  ({} days ago)",
@@ -2699,7 +2707,7 @@ fn cmd_archive_search(cwd: &Path, query: &str, json: bool) -> color_eyre::Result
     for card in matches {
         let age_start = card.completed.unwrap_or(card.updated);
         let age_days = (now - age_start).num_days().max(0);
-        let date_str = age_start.format("%Y-%m-%d").to_string();
+        let date_str = kando::board::localtime::day(age_start).to_string();
         match writeln!(
             out,
             "  {:<6}  {:<40}  completed {}  ({} days ago)",
@@ -6710,7 +6718,7 @@ mod tests {
         assert_eq!(card.assignees, vec!["alice"]);
         assert!(card.is_blocked());
         // due_offset_days=7 means today + 7 days
-        let expected_due = chrono::Utc::now().date_naive()
+        let expected_due = kando::board::localtime::today()
             .checked_add_days(chrono::Days::new(7)).unwrap();
         assert_eq!(card.due, Some(expected_due));
         // Body trailing newline is trimmed by parse_frontmatter on card reload
