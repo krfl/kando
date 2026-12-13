@@ -243,12 +243,7 @@ assert_json_valid "json hooks list"  "$KANDO" --json hooks list
 
 echo "--- CSV output ---"
 assert "csv list"             "$KANDO" list --csv
-assert "csv tags"             "$KANDO" tags --csv
-assert "csv col list"         "$KANDO" col list --csv
 assert "csv metrics"          "$KANDO" metrics --csv
-assert "csv trash"            "$KANDO" trash --csv
-assert "csv archive list"     "$KANDO" archive list --csv
-assert "csv template list"    "$KANDO" template list --csv
 
 echo
 echo "All smoke tests completed."

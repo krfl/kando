@@ -454,26 +454,23 @@ Mutation commands return result objects (e.g. `{"id", "title", "column"}`). Read
 
 ### CSV Output
 
-All tabular commands support `--csv` for spreadsheet-friendly output. Fields containing commas or quotes are automatically escaped per RFC 4180. `--csv` conflicts with `--json`, so pick one or the other.
+`kando list` and `kando metrics` can print CSV for a spreadsheet. Fields that contain commas or quotes are escaped the way RFC 4180 says. `--csv` cannot be combined with `--json`, so pick one.
 
 ```sh
 kando list --csv
-kando tags --csv
-kando col list --csv
-kando trash --csv
-kando archive list --csv
-kando archive search "login" --csv
 kando metrics --csv
-kando template list --csv
 ```
 
-Board data then goes straight into whatever else you use:
+From there you can pipe it into other tools or save it to a file:
 
 ```sh
 kando list --csv | cut -d, -f1,5    # just IDs and titles
 kando metrics --csv > report.csv     # export to spreadsheet
-kando tags --csv | sort -t, -k2 -rn # tags sorted by count
 ```
+
+`kando list` covers every column, the archive too. Its last CSV column is `completed`. It holds the day a card was finished, counted in UTC. It is empty for a card that is not done. `kando list --column archive --csv` gives you the archived cards alone.
+
+The other commands print JSON with `--json` when a script needs their output.
 
 ## Card format
 
