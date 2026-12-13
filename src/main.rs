@@ -1385,7 +1385,13 @@ fn list_csv_row(card: &Card, column_name: &str, now: chrono::DateTime<chrono::Ut
 
 fn cmd_list(cwd: &Path, tag: Option<&str>, column: Option<&str>, overdue: bool, json: bool, csv: bool) -> color_eyre::Result<()> {
     let (_ctx, board) = read_board(cwd)?;
-    let today = kando::board::localtime::today();
+    // A person asks what is overdue where they are. A script gets the same
+    // cards on every machine, so for it the day is the UTC day.
+    let today = if json || csv {
+        chrono::Utc::now().date_naive()
+    } else {
+        kando::board::localtime::today()
+    };
 
     // Collect filtered cards per column (shared by JSON, CSV, and human output).
     let filtered: Vec<(&kando::board::Column, Vec<&Card>)> = board.columns.iter()
@@ -2545,7 +2551,13 @@ fn cmd_metrics(cwd: &Path, weeks: Option<u32>, csv: bool, json: bool) -> color_e
     let (ctx, board) = read_board(cwd)?;
     let kando_dir = &ctx.kando_dir;
     let since = weeks.map(|w| chrono::Utc::now() - chrono::TimeDelta::weeks(w as i64));
-    let metrics = kando::board::metrics::compute_metrics(&board, since, Some(kando_dir));
+    // A script gets UTC weeks, the same on every machine. A person gets
+    // the weeks of their own calendar.
+    let metrics = if json || csv {
+        kando::board::metrics::compute_metrics(&board, since, Some(kando_dir))
+    } else {
+        kando::board::metrics::compute_metrics_local(&board, since, Some(kando_dir))
+    };
 
     if json {
         return print_json(&metrics);
@@ -6710,6 +6722,7 @@ mod tests {
         let slug = generate_template_slug("Bug", &[]);
         save_template(&kando_dir, &slug, &tmpl).unwrap();
 
+        let today_before = kando::board::localtime::today();
         cmd_add(dir.path(), "Login crash", vec![], vec![], None, None, Some("bug"), None, false).unwrap();
         let board = load_board(&kando_dir).unwrap();
         let card = &board.columns[0].cards[0];
@@ -6717,10 +6730,11 @@ mod tests {
         assert_eq!(card.tags, vec!["bug"]);
         assert_eq!(card.assignees, vec!["alice"]);
         assert!(card.is_blocked());
-        // due_offset_days=7 means today + 7 days
-        let expected_due = kando::board::localtime::today()
-            .checked_add_days(chrono::Days::new(7)).unwrap();
-        assert_eq!(card.due, Some(expected_due));
+        // due_offset_days=7 means today + 7 days. Midnight may pass while
+        // the test runs, so "today" is read before and after.
+        let in_a_week = |day: chrono::NaiveDate| day.checked_add_days(chrono::Days::new(7));
+        let due_after = in_a_week(kando::board::localtime::today());
+        assert!(card.due == in_a_week(today_before) || card.due == due_after, "{:?}", card.due);
         // Body trailing newline is trimmed by parse_frontmatter on card reload
         assert_eq!(card.body, "## Steps\n\n## Expected");
     }

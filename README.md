@@ -476,7 +476,7 @@ The other commands print JSON with `--json` when a script needs their output.
 
 Kando stores every time in UTC, so a board reads the same on every machine. `--json` and `--csv` print those UTC times as they are.
 
-What you read on screen is in the time zone of your machine. That goes for the board, the card details and the plain output of commands like `kando trash` and `kando archive list`. "Today" is your day too: a card is overdue once its due date has passed where you are.
+What you read on screen is in the time zone of your machine. That goes for the board, the card details and the plain output of commands like `kando trash` and `kando archive list`. "Today" is your day too: a card is overdue once its due date has passed where you are. With `--json` or `--csv`, `kando list --overdue` goes by the UTC day instead, so a script gets the same cards on every machine.
 
 ## Card format
 
